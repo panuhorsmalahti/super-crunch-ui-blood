@@ -1,12 +1,12 @@
 {
-  "date": "2026-12-29T06:02:08.653Z",
+  "date": "2026-12-29T10:18:46.710Z",
   "rust": "3d0b903b606f99eae7b953800cb432e1a7cb3d95",
   "summary": [
     {
       "app": "tracker",
       "super-crunch-ui": {
-        "kB": 293.8330078125,
-        "brotli": 80.3388671875
+        "kB": 272.373046875,
+        "brotli": 78.6103515625
       },
       "super-crunch-ui (Rust)": {
         "kB": 222.9140625,
@@ -16,8 +16,8 @@
     {
       "app": "board",
       "super-crunch-ui": {
-        "kB": 251.478515625,
-        "brotli": 73.052734375
+        "kB": 251.53125,
+        "brotli": 72.265625
       },
       "super-crunch-ui (Rust)": {
         "kB": 201.23046875,
@@ -27,8 +27,8 @@
     {
       "app": "media",
       "super-crunch-ui": {
-        "kB": 209.560546875,
-        "brotli": 64.2392578125
+        "kB": 217.0810546875,
+        "brotli": 64.740234375
       },
       "super-crunch-ui (Rust)": {
         "kB": 225.59375,
@@ -38,8 +38,8 @@
     {
       "app": "rows",
       "super-crunch-ui": {
-        "kB": 167.6865234375,
-        "brotli": 51.0078125
+        "kB": 156.802734375,
+        "brotli": 48.9873046875
       },
       "super-crunch-ui (Rust)": {
         "kB": 80.798828125,
@@ -49,8 +49,8 @@
     {
       "app": "grid",
       "super-crunch-ui": {
-        "kB": 161.3740234375,
-        "brotli": 50.1865234375
+        "kB": 158.6767578125,
+        "brotli": 49.5439453125
       },
       "super-crunch-ui (Rust)": {
         "kB": 93.6396484375,

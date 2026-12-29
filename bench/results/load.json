@@ -1,0 +1,222 @@
+{
+  "browser": "161.0.8219.4",
+  "cpu": "Apple M3 Pro",
+  "date": "2026-12-29T10:14:16.396Z",
+  "summary": [
+    {
+      "load": "this machine, no delay",
+      "vanilla": {
+        "painted": 298.304999999702,
+        "ready": 221.60500000044703,
+        "kB": 1.8046875
+      },
+      "super-crunch-ui": {
+        "painted": 283.63999999687076,
+        "ready": 86.5300000011921,
+        "kB": 55.4775390625
+      },
+      "super-crunch-ui, prerendered": {
+        "painted": 243.80499999970198,
+        "ready": 449.2449999973178,
+        "kB": 75.8818359375
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 274.73000000044703,
+        "ready": 84.08500000089407,
+        "kB": 35.685546875
+      },
+      "super-crunch-ui (Rust), prerendered": {
+        "painted": 242.0949999988079,
+        "ready": 440.32499999925494,
+        "kB": 56.08984375
+      },
+      "solid": {
+        "painted": 321.945000000298,
+        "ready": 249.57000000029802,
+        "kB": 6.46484375
+      },
+      "react": {
+        "painted": 342.6650000028312,
+        "ready": 268.9750000014901,
+        "kB": 60.0341796875
+      }
+    },
+    {
+      "load": "fast 4G, 4x slower CPU",
+      "vanilla": {
+        "painted": 1162.199999999255,
+        "ready": 906.8000000007451,
+        "kB": 1.8046875
+      },
+      "super-crunch-ui": {
+        "painted": 1133.605000000447,
+        "ready": 400.6350000016391,
+        "kB": 55.4775390625
+      },
+      "super-crunch-ui, prerendered": {
+        "painted": 312.10500000044703,
+        "ready": 2712.769999999553,
+        "kB": 75.8818359375
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 1085.4550000019372,
+        "ready": 362.45500000193715,
+        "kB": 35.685546875
+      },
+      "super-crunch-ui (Rust), prerendered": {
+        "painted": 313.01500000059605,
+        "ready": 2675.939999997616,
+        "kB": 56.08984375
+      },
+      "solid": {
+        "painted": 1237.300000000745,
+        "ready": 1003.9950000010431,
+        "kB": 6.46484375
+      },
+      "react": {
+        "painted": 1352.8649999983609,
+        "ready": 1120.390000000596,
+        "kB": 60.0341796875
+      }
+    },
+    {
+      "load": "slow 4G, 4x slower CPU",
+      "vanilla": {
+        "painted": 1356.265000000596,
+        "ready": 1102.1349999979138,
+        "kB": 1.8046875
+      },
+      "super-crunch-ui": {
+        "painted": 1566.214999999851,
+        "ready": 823.6000000014901,
+        "kB": 55.4775390625
+      },
+      "super-crunch-ui, prerendered": {
+        "painted": 390.89499999955297,
+        "ready": 2784.740000002086,
+        "kB": 75.8818359375
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 1440.6700000017881,
+        "ready": 709.609999999404,
+        "kB": 35.685546875
+      },
+      "super-crunch-ui (Rust), prerendered": {
+        "painted": 391.8800000026822,
+        "ready": 2746.120000001043,
+        "kB": 56.08984375
+      },
+      "solid": {
+        "painted": 1449.460000000894,
+        "ready": 1216.230000000447,
+        "kB": 6.46484375
+      },
+      "react": {
+        "painted": 1789.905000001192,
+        "ready": 1561.2600000016391,
+        "kB": 60.0341796875
+      }
+    }
+  ],
+  "tracker": [
+    {
+      "load": "this machine, no delay",
+      "super-crunch-ui": {
+        "painted": 62.0950000025332,
+        "ready": 69.20500000193715,
+        "kB": 88.6171875
+      },
+      "super-crunch-ui, not prerendered": {
+        "painted": 76.63000000268221,
+        "ready": 57.525000002235174,
+        "kB": 85.501953125
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 61.85999999940395,
+        "ready": 68.4050000011921,
+        "kB": 73.439453125
+      },
+      "super-crunch-ui (Rust), not prerendered": {
+        "painted": 80.26000000163913,
+        "ready": 56.40500000119209,
+        "kB": 70.32421875
+      },
+      "solid": {
+        "painted": 74.26500000059605,
+        "ready": 55.41999999806285,
+        "kB": 14.107421875
+      },
+      "react": {
+        "painted": 84.1550000011921,
+        "ready": 65.46499999985099,
+        "kB": 64.3662109375
+      }
+    },
+    {
+      "load": "fast 4G, 4x slower CPU",
+      "super-crunch-ui": {
+        "painted": 184.73000000044703,
+        "ready": 305.85999999940395,
+        "kB": 88.6171875
+      },
+      "super-crunch-ui, not prerendered": {
+        "painted": 355.28999999910593,
+        "ready": 300.9949999973178,
+        "kB": 85.501953125
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 183.25999999791384,
+        "ready": 288.0400000028312,
+        "kB": 73.439453125
+      },
+      "super-crunch-ui (Rust), not prerendered": {
+        "painted": 340.1300000026822,
+        "ready": 287.125,
+        "kB": 70.32421875
+      },
+      "solid": {
+        "painted": 301.6200000010431,
+        "ready": 247.42999999970198,
+        "kB": 14.107421875
+      },
+      "react": {
+        "painted": 367.67500000074506,
+        "ready": 314.464999999851,
+        "kB": 64.3662109375
+      }
+    },
+    {
+      "load": "slow 4G, 4x slower CPU",
+      "super-crunch-ui": {
+        "painted": 283.85500000044703,
+        "ready": 853.7800000011921,
+        "kB": 88.6171875
+      },
+      "super-crunch-ui, not prerendered": {
+        "painted": 902.9250000007451,
+        "ready": 850.1299999989569,
+        "kB": 85.501953125
+      },
+      "super-crunch-ui (Rust)": {
+        "painted": 285.4899999983609,
+        "ready": 773.429999999702,
+        "kB": 73.439453125
+      },
+      "super-crunch-ui (Rust), not prerendered": {
+        "painted": 826.0599999986589,
+        "ready": 773.125,
+        "kB": 70.32421875
+      },
+      "solid": {
+        "painted": 532.9050000011921,
+        "ready": 480.33500000089407,
+        "kB": 14.107421875
+      },
+      "react": {
+        "painted": 814.75,
+        "ready": 761.6299999989569,
+        "kB": 64.3662109375
+      }
+    }
+  ]
+}

@@ -42,17 +42,23 @@ enums and hands it back later: a message to `update`, a part to `render`. A
 variant can carry what a closure would have captured, such as the id of a row.
 
 The model and the framework's own state, `Cx`, are kept in one box between calls
-from JS. Each exported function takes them out, runs, and puts them back.
-Exports cannot be generic, and Blood has no macros, so every app has the same
-few lines per export in its `glue.blood`, with its own type names.
+from JS. Each exported function opens it, runs, and closes it again. The box
+holds them behind a list of one and is opened with a key that the app makes
+once, as a constant: opening it then moves three words, and works out nothing
+about the types inside. Exports cannot be generic, and Blood has no macros, so
+every app has the same few lines per export in its `glue.blood`, with its own
+type names.
 
 ## State (`runtime.blood`, `graph.blood`, `signal.blood`)
 
 Signals, memos and effects form a graph. A write marks what depends on it: direct
 dependents as dirty, indirect ones as "check". When the batch ends, effects run
-in order; one marked "check" first asks its sources whether they really changed.
-So a memo that computes the same value again stops the update there, and nothing
-runs twice or sees a mixture of old and new state.
+in the order they were created in, owners before what they own; one marked
+"check" first asks its sources whether they really changed. So a memo that
+computes the same value again stops the update there, and nothing runs twice or
+sees a mixture of old and new state. The queue holds one number per effect and
+is sorted by counting, not by comparing: a frame of the grid queues tens of
+thousands, and that is two passes over them.
 
 The value of a signal or memo is a field of the model. What the framework keeps
 is a node that others subscribe to, in one array of slots. `signal.value` reads
@@ -74,10 +80,12 @@ A view is built by calls, in document order: `cx.open("button")`, its static
 attributes, what is bound to it, its children, `cx.close()`. A view also has a
 number. The first time that a view with a given number is built, the calls
 record its static part as a template, which JS builds once and from then on
-copies with `cloneNode`, the fastest way to create elements. Later, the same
-calls only hand out node ids and record what is bound. So a view with the same
-number has to make the same calls every time; what varies goes into a slot or
-a list. Places that change get consecutive node ids, in document order, so one
+copies with `cloneNode`, the fastest way to create elements. The template also
+keeps what its calls were answered: which node each bound place is, and the
+number of each name. Later, the same calls read those answers in order: they
+hand out node ids and record what is bound, and the calls for static parts do
+nothing at all. So a view with the same number has to make the same calls
+every time; what varies goes into a slot or a list. Places that change get consecutive node ids, in document order, so one
 operation creates and names any number of nodes.
 
 A `cx.bind_text(part)` or a `cx.hole()` in the markup is an empty text node. It
@@ -88,8 +96,11 @@ All text and attribute values of one view share one effect. When a signal
 that any of them reads changes, each is evaluated again and compared with what
 it wrote last, and only those that differ are written. One effect per view, not
 one per value, makes a view cheaper to create and to remove, which is what long
-lists consist of. The price is that the other values of the same view are
-evaluated again as well, so an expensive computation belongs in a memo.
+lists consist of. That effect is also what owns the view's elements and its
+event handlers, so a view is one slot of the graph, and its handlers are
+entries in a table of their own. The price is that the other values of the
+same view are evaluated again as well, so an expensive computation belongs in
+a memo.
 Whatever produces structure has an effect of its own: a child view, a slot, a
 list. So has a form control.
 
@@ -156,7 +167,7 @@ is not needed join the current batch, in order with the DOM operations around th
 
 A call comes in two kinds. During `scui.js.call(mut m, mut cx, ..)` JS may call
 the app back, for example from `dispatchEvent`: the call puts the model back
-into its box first, and that costs about 0.4 microseconds. `scui.js.call_leaf(mut
+into its box first, and that costs about 0.3 microseconds. `scui.js.call_leaf(mut
 cx, ..)` leaves the model where it is, and costs what the crossing costs. A call
 back into the app during a leaf call is refused and logged.
 

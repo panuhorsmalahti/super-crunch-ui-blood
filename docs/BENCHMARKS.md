@@ -19,19 +19,59 @@ of it to Blood. Every benchmark also measures the Rust version, as the column
 "super-crunch-ui (Rust)": `bench/baseline.mjs` takes the last commit before the
 conversion out of this repository's history and builds its examples with its
 own tools, which needs Rust with the `wasm32-unknown-unknown` target. Both
-versions use the same JS runtime and the same protocol, and the driver checks
-that they produce the same pages, so what the columns compare is the code that
-the two compilers make of the same design.
+versions use the same JS runtime and the same protocol, they send the browser
+the same operations, and the driver checks that they produce the same pages.
 
-* **The same algorithms.** The tracker sorts 20,000 issues with a comparator in
-  both, as the JavaScript versions do. Blood's standard library also has a
-  radix sort by key, which would do that step several times faster; it is not
-  used, as it would compare sorting algorithms and not languages.
-* **Module size.** A small Blood module is about twice the size of the Rust one,
-  and the difference shrinks as an app grows: see the last tables.
-* **Calls into the browser** cost the same in both, except where JS may call the
-  app back during the call. Rust allows that in every call. In Blood it is a
-  kind of call of its own, which first puts the app's state away.
+The two columns do not compare two compilers on the same code. Converted line
+by line, this version was a little slower than the Rust one: by 7% in the
+tracker, 2% in the table and up to 14% in the grid. It has been worked on
+since, to be the faster of the two, and the Rust version has not. What this
+one does differently:
+
+* **The tracker's issues are small records.** An issue is 16 bytes, and the
+  titles are kept apart from it. All titles in lower case lie in one buffer,
+  which a search goes through 16 positions at a time, in the order the issues
+  are stored in. The Rust version has two strings in every issue, each
+  somewhere else in memory, and visits them in sorted order. A search takes
+  two thirds of the time for it, and an edit, after which everything is sorted
+  and filtered again, a little over half.
+* **A view is one slot in the graph of state.** The Rust version has one for
+  its effect, one for its elements and one for each of its handlers. A
+  template also remembers what the calls that build it were answered, so
+  building another copy of a view looks up no names.
+* **Lists and selectors find their keys in a table of their own**, not in a
+  hash map, and the stamp of a row hashes its text eight bytes at a time.
+* **The queue of effects is sorted by counting**: one number per effect, and
+  two passes over them. The Rust version sorts by comparing. With half of
+  90,000 boxes changing in a frame, that was nearly half of the time spent in
+  wasm.
+* **The app's state is reached with a key that is made once.** The Rust version
+  keeps its state where every function finds it for nothing. Blood has no
+  such place: the state is in a box, and the first conversion worked out, at
+  every call from JS, a hash of what the box holds.
+
+Only the last of these has to do with Blood. The Rust version could be changed
+in the other ways too, and nothing here says how the two would compare then.
+
+* **The same algorithms in the apps.** The tracker sorts 20,000 issues with a
+  comparator in both, as the JavaScript versions do. Blood's standard library
+  also has a radix sort by key, which would do that step several times
+  faster; it is not used, as it would compare sorting algorithms and not
+  frameworks.
+
+The Rust version is still ahead in two things:
+
+* **Module size, and with it loading over a slow network.** A small Blood
+  module is about twice the size of the Rust one, and the difference shrinks
+  as an app grows: see the last tables. Without a delay both are ready within
+  a few milliseconds of each other. On a slow connection the smaller download
+  is ready first.
+* **Calls into the browser.** A call costs 3 to 12 nanoseconds more here: in
+  Blood a short name is a value and not an address, so it is looked up for
+  every call. And where JS may call the app back during a call, which the Rust
+  version allows in every call, this one first moves the app's state to where
+  that inner call finds it, and back afterwards. That is a kind of call of its
+  own, and costs several times as much.
 
 ## The issue tracker
 
@@ -42,9 +82,10 @@ as a server would push them. It exists four times: `examples/tracker` in
 super-crunch-ui, the same in Rust, `bench/apps/tracker-react.jsx` and
 `bench/apps/tracker-solid.jsx`.
 
-* **The same work.** Every version keeps the same data and uses the same
+* **The same work.** Every version has the same issues and uses the same
   algorithms: sort everything with a comparator, filter, take a page. Nothing is
-  indexed or updated incrementally, in any of them.
+  indexed or updated incrementally, in any of them. How the issues lie in
+  memory is each version's own: see above for what this one does.
 * **The same page.** After each interaction the driver compares the pages of all
   versions, element by element, and fails if they differ.
 * **Each written the usual way.** React has one reducer, `useMemo` for what is
@@ -114,7 +155,7 @@ These are tests on one computer, in one browser. Measure your own app.
 
 <!-- results: generated by `npm run bench:report`, do not edit below -->
 
-Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each row is bold.
+Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-29. The best value of each row is bold.
 
 ## Issue tracker
 
@@ -122,51 +163,75 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 
 | | super-crunch-ui | super-crunch-ui (Rust) | solid | react |
 |---|--:|--:|--:|--:|
-| search: type one letter | 1.69 | **1.45** | 1.87 | 1.71 |
-| search: narrow to two words | 2.10 | **1.73** | 2.33 | 2.14 |
-| search: clear | 1.12 | **1.04** | 1.81 | 1.72 |
-| filter by status | 0.98 | **0.91** | 1.74 | 1.51 |
-| filter by assignee | 1.06 | **1.04** | 1.83 | 1.59 |
-| sort by title | 5.90 | **5.38** | 12.02 | 11.92 |
-| reverse the sort | 5.87 | **5.83** | 12.49 | 12.47 |
-| next page | 0.95 | **0.92** | 1.72 | 1.44 |
-| open an issue | **0.27** | 0.30 | 0.35 | 0.59 |
-| switch to another issue | 0.15 | **0.14** | 0.18 | 0.42 |
-| close the issue | 0.14 | **0.13** | 0.18 | 0.36 |
-| edit its title, one key | 2.61 | **2.16** | 5.93 | 5.90 |
-| change its status | 2.58 | **2.17** | 5.91 | 5.81 |
-| toggle one of its labels | 2.62 | **2.16** | 6.00 | 5.85 |
-| receive 200 changes | 3.00 | **2.63** | 7.23 | 7.07 |
-| close all matching issues | 3.92 | **3.29** | 7.60 | 7.42 |
-| switch to the board | **0.89** | 0.96 | 1.95 | 1.60 |
-| switch back to the list | **1.00** | 1.01 | 1.72 | 1.46 |
-| load all data again | **5.70** | 6.48 | 10.97 | 10.87 |
-| relative to super-crunch-ui (geometric mean) | 1.00 | **0.93** | 1.74 | 1.83 |
+| search: type one letter | **0.94** | 1.44 | 1.84 | 1.67 |
+| search: narrow to two words | **1.12** | 1.73 | 2.27 | 2.17 |
+| search: clear | **1.04** | 1.06 | 1.83 | 1.71 |
+| filter by status | **0.90** | 0.92 | 1.71 | 1.50 |
+| filter by assignee | **0.98** | 1.01 | 1.81 | 1.59 |
+| sort by title | **4.23** | 5.40 | 12.01 | 11.93 |
+| reverse the sort | **4.22** | 5.83 | 12.56 | 12.45 |
+| next page | **0.91** | 0.94 | 1.71 | 1.45 |
+| open an issue | **0.26** | 0.30 | 0.35 | 0.58 |
+| switch to another issue | **0.13** | 0.14 | 0.18 | 0.42 |
+| close the issue | **0.13** | **0.13** | 0.19 | 0.37 |
+| edit its title, one key | **1.16** | 2.18 | 5.89 | 5.94 |
+| change its status | **1.16** | 2.13 | 5.89 | 5.82 |
+| toggle one of its labels | **1.19** | 2.19 | 5.95 | 5.82 |
+| receive 200 changes | **1.73** | 2.63 | 7.09 | 7.02 |
+| close all matching issues | **1.91** | 3.29 | 7.55 | 7.42 |
+| switch to the board | **0.88** | 0.96 | 1.93 | 1.66 |
+| switch back to the list | **0.96** | 1.00 | 1.70 | 1.43 |
+| load all data again | **4.94** | 6.47 | 11.02 | 10.79 |
+| relative to super-crunch-ui (geometric mean) | **1.00** | 1.30 | 2.41 | 2.54 |
 
 **Script, style and layout.** The same, plus the work the browser does because of it.
 
 | | super-crunch-ui | super-crunch-ui (Rust) | solid | react |
 |---|--:|--:|--:|--:|
-| search: type one letter | 3.59 | **3.36** | 3.75 | 3.61 |
-| search: narrow to two words | 4.54 | **4.15** | 4.78 | 4.57 |
-| search: clear | 5.04 | **5.00** | 5.65 | 5.55 |
-| filter by status | 3.83 | **3.74** | 4.52 | 4.32 |
-| filter by assignee | **4.31** | 4.32 | 5.05 | 4.79 |
-| sort by title | 9.17 | **8.64** | 15.31 | 15.26 |
-| reverse the sort | 9.05 | **8.99** | 15.76 | 15.66 |
-| next page | 4.31 | **4.25** | 5.00 | 4.74 |
-| open an issue | 1.60 | **1.57** | 1.60 | 1.88 |
-| switch to another issue | **0.57** | **0.57** | 0.63 | 0.85 |
-| close the issue | 0.75 | **0.73** | 0.79 | 0.96 |
-| edit its title, one key | 2.95 | **2.47** | 6.22 | 6.23 |
-| change its status | 3.00 | **2.56** | 6.28 | 6.20 |
-| toggle one of its labels | 2.91 | **2.46** | 6.30 | 6.17 |
-| receive 200 changes | 6.25 | **5.87** | 10.54 | 10.35 |
-| close all matching issues | 6.99 | **6.34** | 10.83 | 10.59 |
-| switch to the board | **3.08** | 3.16 | 4.12 | 3.77 |
-| switch back to the list | **4.90** | 4.94 | 5.47 | 5.21 |
-| load all data again | **9.03** | 9.77 | 14.33 | 14.22 |
-| relative to super-crunch-ui (geometric mean) | 1.00 | **0.96** | 1.37 | 1.38 |
+| search: type one letter | **2.86** | 3.37 | 3.70 | 3.55 |
+| search: narrow to two words | **3.57** | 4.18 | 4.71 | 4.59 |
+| search: clear | 5.09 | **5.07** | 5.63 | 5.50 |
+| filter by status | **3.75** | 3.76 | 4.49 | 4.27 |
+| filter by assignee | **4.19** | 4.24 | 5.02 | 4.79 |
+| sort by title | **7.50** | 8.68 | 15.31 | 15.22 |
+| reverse the sort | **7.38** | 8.99 | 15.81 | 15.66 |
+| next page | **4.26** | 4.30 | 4.99 | 4.73 |
+| open an issue | **1.55** | 1.59 | 1.61 | 1.88 |
+| switch to another issue | **0.56** | 0.58 | 0.61 | 0.86 |
+| close the issue | 0.74 | **0.73** | 0.80 | 0.98 |
+| edit its title, one key | **1.49** | 2.50 | 6.19 | 6.28 |
+| change its status | **1.56** | 2.53 | 6.28 | 6.21 |
+| toggle one of its labels | **1.54** | 2.50 | 6.24 | 6.13 |
+| receive 200 changes | **4.98** | 5.87 | 10.39 | 10.31 |
+| close all matching issues | **4.99** | 6.36 | 10.79 | 10.59 |
+| switch to the board | **3.08** | 3.16 | 4.11 | 3.86 |
+| switch back to the list | **4.84** | 4.85 | 5.37 | 5.15 |
+| load all data again | **8.40** | 9.80 | 14.37 | 14.14 |
+| relative to super-crunch-ui (geometric mean) | **1.00** | 1.16 | 1.65 | 1.67 |
+
+## Loading the issue tracker
+
+**First contentful paint.** Milliseconds, empty cache.
+
+| | super-crunch-ui | super-crunch-ui, not prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), not prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|
+| this machine, no delay | **62** | 77 | **62** | 80 | 74 | 84 |
+| fast 4G, 4x slower CPU | 185 | 355 | **183** | 340 | 302 | 368 |
+| slow 4G, 4x slower CPU | **284** | 903 | 285 | 826 | 533 | 815 |
+
+**Ready.** Milliseconds until a click on "Next" turns the page.
+
+| | super-crunch-ui | super-crunch-ui, not prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), not prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|
+| this machine, no delay | 69 | 58 | 68 | 56 | **55** | 65 |
+| fast 4G, 4x slower CPU | 306 | 301 | 288 | 287 | **247** | 314 |
+| slow 4G, 4x slower CPU | 854 | 850 | 773 | 773 | **480** | 762 |
+
+**Transferred.** Kilobytes, compressed.
+
+| | super-crunch-ui | super-crunch-ui, not prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), not prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|
+| whole page | 89 | 86 | 73 | 70 | **14** | 64 |
 
 ## Table rows
 
@@ -174,31 +239,31 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 
 | | vanilla | super-crunch-ui | super-crunch-ui (Rust) | solid | react |
 |---|--:|--:|--:|--:|--:|
-| create 1,000 rows | **1.38** | 1.85 | 1.79 | 1.86 | 4.53 |
-| replace 1,000 rows | **2.98** | 3.48 | 3.49 | 4.00 | 7.81 |
-| update every 10th of 1,000 | **0.07** | 0.15 | 0.16 | 0.20 | 0.69 |
-| select row | **0.02** | 0.04 | 0.04 | 0.07 | 0.43 |
-| swap rows | **0.04** | 0.11 | 0.10 | 0.23 | 4.27 |
-| remove row | **0.03** | 0.08 | 0.07 | 0.20 | 0.76 |
-| create 10,000 rows | **13.22** | 18.16 | 17.56 | 17.12 | 145.29 |
-| append 1,000 to 10,000 | **1.37** | 2.27 | 2.16 | 2.67 | 7.63 |
-| clear 1,000 rows | **1.68** | 1.93 | 2.03 | 2.04 | 3.46 |
-| relative to vanilla (geometric mean) | **1.00** | 1.75 | 1.71 | 2.40 | 9.73 |
+| create 1,000 rows | **1.38** | 1.72 | 1.78 | 1.86 | 4.56 |
+| replace 1,000 rows | **2.95** | 3.36 | 3.51 | 3.97 | 8.11 |
+| update every 10th of 1,000 | **0.07** | 0.14 | 0.16 | 0.20 | 0.70 |
+| select row | **0.02** | 0.04 | 0.04 | 0.07 | 0.42 |
+| swap rows | **0.04** | 0.08 | 0.11 | 0.24 | 4.29 |
+| remove row | **0.03** | 0.07 | 0.08 | 0.20 | 0.77 |
+| create 10,000 rows | **13.31** | 17.38 | 17.72 | 16.98 | 145.52 |
+| append 1,000 to 10,000 | **1.37** | 2.03 | 2.20 | 2.65 | 7.67 |
+| clear 1,000 rows | **1.68** | 1.87 | 2.04 | 2.06 | 3.71 |
+| relative to vanilla (geometric mean) | **1.00** | 1.55 | 1.69 | 2.35 | 9.70 |
 
 **Script, style and layout.** The same, plus the work the browser does because of it.
 
 | | vanilla | super-crunch-ui | super-crunch-ui (Rust) | solid | react |
 |---|--:|--:|--:|--:|--:|
-| create 1,000 rows | **15.20** | 15.30 | 15.27 | 15.27 | 18.04 |
-| replace 1,000 rows | **16.17** | 16.73 | 16.81 | 17.27 | 21.12 |
-| update every 10th of 1,000 | 1.89 | 1.89 | **1.87** | 1.99 | 2.59 |
-| select row | **0.04** | 0.06 | 0.05 | 0.09 | 0.46 |
-| swap rows | **1.98** | 2.04 | 2.03 | 2.23 | 16.75 |
-| remove row | **3.50** | 3.59 | 3.57 | 3.78 | 4.20 |
-| create 10,000 rows | 168.90 | 168.96 | **168.45** | 174.01 | 306.80 |
-| append 1,000 to 10,000 | **34.85** | 36.58 | 36.84 | 36.11 | 41.57 |
-| clear 1,000 rows | **1.70** | 1.97 | 2.07 | 2.07 | 3.50 |
-| relative to vanilla (geometric mean) | **1.00** | 1.08 | 1.07 | 1.17 | 2.18 |
+| create 1,000 rows | 15.28 | **15.21** | 15.31 | 15.28 | 18.12 |
+| replace 1,000 rows | **16.16** | 16.65 | 16.79 | 17.21 | 21.41 |
+| update every 10th of 1,000 | **1.82** | 1.88 | 1.87 | 1.99 | 2.56 |
+| select row | **0.04** | 0.05 | 0.06 | 0.09 | 0.45 |
+| swap rows | **1.96** | 2.03 | 2.04 | 2.27 | 16.77 |
+| remove row | **3.51** | 3.59 | 3.58 | 3.77 | 4.25 |
+| create 10,000 rows | 169.50 | **168.68** | 169.19 | 173.52 | 307.59 |
+| append 1,000 to 10,000 | **34.83** | 36.75 | 36.86 | 36.01 | 41.95 |
+| clear 1,000 rows | **1.71** | 1.91 | 2.08 | 2.10 | 3.74 |
+| relative to vanilla (geometric mean) | **1.00** | 1.05 | 1.08 | 1.17 | 2.17 |
 
 ## Grid of boxes
 
@@ -206,29 +271,29 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 
 | | vanilla | super-crunch-ui | super-crunch-ui (Rust) | solid | react (tuned) | react |
 |---|--:|--:|--:|--:|--:|--:|
-| 100 x 100, 1% | **0.13** | 0.17 | 0.17 | 0.24 | 1.34 | 1.52 |
-| 100 x 100, 10% | **0.39** | 0.55 | 0.50 | 1.04 | 1.83 | 1.85 |
-| 100 x 100, 50% | 0.99 | 0.96 | **0.84** | 2.14 | 2.70 | 2.34 |
-| 200 x 200, 10% | 1.63 | 1.61 | **1.52** | 4.22 | 15.17 | 8.47 |
-| 200 x 200, 50% | 5.84 | 4.21 | **3.88** | 17.87 | 18.44 | 11.32 |
-| 300 x 300, 10% | 4.54 | 3.83 | **3.72** | 12.44 | 22.21 | 21.42 |
-| 300 x 300, 50% | 17.37 | 10.11 | **9.83** | 49.00 | 57.97 | 27.91 |
-| 100 x 100, 10%, 4x slower CPU | **1.06** | 1.31 | 1.20 | 3.51 | 10.03 | 6.98 |
-| 100 x 100, 50%, 4x slower CPU | 3.82 | 3.71 | **3.38** | 9.45 | 14.74 | 9.88 |
+| 100 x 100, 1% | **0.08** | 0.11 | 0.12 | 0.18 | 1.13 | 1.43 |
+| 100 x 100, 10% | **0.29** | 0.34 | 0.38 | 0.86 | 1.58 | 1.73 |
+| 100 x 100, 50% | 0.89 | **0.67** | 0.75 | 1.94 | 2.59 | 2.30 |
+| 200 x 200, 10% | 1.67 | **1.43** | 1.55 | 4.16 | 14.54 | 8.14 |
+| 200 x 200, 50% | 5.73 | **3.21** | 3.95 | 17.57 | 17.76 | 11.10 |
+| 300 x 300, 10% | 4.48 | **3.34** | 3.71 | 12.70 | 21.28 | 19.33 |
+| 300 x 300, 50% | 16.77 | **7.77** | 9.74 | 49.48 | 53.99 | 26.95 |
+| 100 x 100, 10%, 4x slower CPU | **0.86** | 0.93 | 1.05 | 3.16 | 7.18 | 6.33 |
+| 100 x 100, 50%, 4x slower CPU | 3.36 | **2.61** | 3.03 | 8.94 | 12.41 | 9.75 |
 
 **Whole frame.** Milliseconds of main-thread work per frame: script, style, layout and paint. Median.
 
 | | vanilla | super-crunch-ui | super-crunch-ui (Rust) | solid | react (tuned) | react |
 |---|--:|--:|--:|--:|--:|--:|
-| 100 x 100, 1% | 3.79 | 3.84 | **3.76** | 3.83 | 4.64 | 4.89 |
-| 100 x 100, 10% | **4.33** | 4.47 | 4.41 | 4.75 | 5.37 | 5.36 |
-| 100 x 100, 50% | 6.13 | 5.96 | **5.86** | 6.80 | 7.27 | 6.98 |
-| 200 x 200, 10% | 15.90 | 15.47 | **15.25** | 18.72 | 30.64 | 22.86 |
-| 200 x 200, 50% | 27.15 | 24.33 | **23.69** | 39.48 | 39.44 | 32.45 |
-| 300 x 300, 10% | 43.97 | 40.89 | **40.42** | 51.30 | 60.77 | 60.46 |
-| 300 x 300, 50% | 70.34 | 58.89 | **58.19** | 99.93 | 108.47 | 78.08 |
-| 100 x 100, 10%, 4x slower CPU | 13.63 | 13.30 | **12.91** | 16.06 | 23.10 | 19.84 |
-| 100 x 100, 50%, 4x slower CPU | 24.15 | 22.71 | **22.28** | 28.77 | 35.88 | 29.45 |
+| 100 x 100, 1% | **3.68** | 3.69 | 3.71 | 3.77 | 4.46 | 4.68 |
+| 100 x 100, 10% | 4.29 | **4.26** | 4.29 | 4.64 | 5.13 | 5.27 |
+| 100 x 100, 50% | 6.05 | **5.73** | 5.84 | 6.63 | 7.13 | 6.96 |
+| 200 x 200, 10% | 15.52 | **14.79** | 14.93 | 18.14 | 29.72 | 22.00 |
+| 200 x 200, 50% | 26.91 | **22.79** | 23.50 | 38.96 | 38.48 | 30.82 |
+| 300 x 300, 10% | 41.66 | **39.32** | 39.67 | 50.77 | 58.57 | 56.24 |
+| 300 x 300, 50% | 67.97 | **55.55** | 57.64 | 100.46 | 102.68 | 76.68 |
+| 100 x 100, 10%, 4x slower CPU | 13.03 | **12.74** | 13.19 | 15.70 | 19.97 | 18.83 |
+| 100 x 100, 50%, 4x slower CPU | 23.20 | **21.37** | 22.13 | 28.29 | 32.30 | 28.93 |
 
 **Frames per second.** The display allows 60.
 
@@ -237,12 +302,36 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 | 100 x 100, 1% | 60 | 60 | 60 | 60 | 60 | 60 |
 | 100 x 100, 10% | 60 | 60 | 60 | 60 | 60 | 60 |
 | 100 x 100, 50% | 60 | 60 | 60 | 60 | 60 | 60 |
-| 200 x 200, 10% | **60** | **60** | **60** | 50 | 32 | 40 |
-| 200 x 200, 50% | 36 | **40** | **40** | 25 | 25 | 31 |
-| 300 x 300, 10% | 23 | **24** | **24** | 19 | 16 | 17 |
-| 300 x 300, 50% | 14 | **17** | **17** | 10 | 9 | 13 |
-| 100 x 100, 10%, 4x slower CPU | **60** | **60** | **60** | 59 | 42 | 49 |
-| 100 x 100, 50%, 4x slower CPU | 41 | **43** | **43** | 34 | 28 | 33 |
+| 200 x 200, 10% | **60** | **60** | **60** | 44 | 33 | 41 |
+| 200 x 200, 50% | 36 | **40** | **40** | 25 | 25 | 32 |
+| 300 x 300, 10% | 24 | **25** | **25** | 20 | 17 | 18 |
+| 300 x 300, 50% | 14 | **18** | 17 | 10 | 10 | 13 |
+| 100 x 100, 10%, 4x slower CPU | **60** | **60** | **60** | 59 | 47 | 51 |
+| 100 x 100, 50%, 4x slower CPU | 42 | **45** | 44 | 35 | 30 | 34 |
+
+## Loading the grid
+
+**First contentful paint.** Milliseconds, empty cache, 300 x 300 boxes.
+
+| | vanilla | super-crunch-ui | super-crunch-ui, prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| this machine, no delay | 298 | 284 | 244 | 275 | **242** | 322 | 343 |
+| fast 4G, 4x slower CPU | 1162 | 1134 | **312** | 1085 | 313 | 1237 | 1353 |
+| slow 4G, 4x slower CPU | 1356 | 1566 | **391** | 1441 | 392 | 1449 | 1790 |
+
+**Ready.** Milliseconds until the boxes change.
+
+| | vanilla | super-crunch-ui | super-crunch-ui, prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| this machine, no delay | 222 | 87 | 449 | **84** | 440 | 250 | 269 |
+| fast 4G, 4x slower CPU | 907 | 401 | 2713 | **362** | 2676 | 1004 | 1120 |
+| slow 4G, 4x slower CPU | 1102 | 824 | 2785 | **710** | 2746 | 1216 | 1561 |
+
+**Transferred.** Kilobytes, compressed.
+
+| | vanilla | super-crunch-ui | super-crunch-ui, prerendered | super-crunch-ui (Rust) | super-crunch-ui (Rust), prerendered | solid | react |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| whole page | **2** | 55 | 76 | 36 | 56 | 6 | 60 |
 
 ## Browser API calls
 
@@ -250,10 +339,10 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 
 | | from JS | super-crunch-ui | super-crunch-ui (Rust) |
 |---|--:|--:|--:|
-| Math.abs(x), with a result | **5** | 83 | 74 |
-| context.moveTo(x, y), without | **5** | 109 | 93 |
-| the same, queued to run with the batch |  | 66 | **54** |
-| the same, where JS may call the app back |  | 393 | **93** |
+| Math.abs(x), with a result | **5** | 82 | 73 |
+| context.moveTo(x, y), without | **5** | 97 | 94 |
+| the same, queued to run with the batch |  | 65 | **53** |
+| the same, where JS may call the app back |  | 424 | **94** |
 
 ## Size of the wasm module
 
@@ -261,18 +350,18 @@ Apple M3 Pro, headless Chromium 161.0.8219.4, 2026-12-28. The best value of each
 
 | | super-crunch-ui | super-crunch-ui (Rust) |
 |---|--:|--:|
-| tracker | 293.8 | **222.9** |
+| tracker | 272.4 | **222.9** |
 | board | 251.5 | **201.2** |
-| media | **209.6** | 225.6 |
-| rows | 167.7 | **80.8** |
-| grid | 161.4 | **93.6** |
+| media | **217.1** | 225.6 |
+| rows | 156.8 | **80.8** |
+| grid | 158.7 | **93.6** |
 
 **Compressed.** Kilobytes with Brotli, as a server sends it.
 
 | | super-crunch-ui | super-crunch-ui (Rust) |
 |---|--:|--:|
-| tracker | 80.3 | **63.3** |
-| board | 73.1 | **61.1** |
-| media | **64.2** | 71.9 |
-| rows | 51.0 | **26.0** |
-| grid | 50.2 | **29.8** |
+| tracker | 78.6 | **63.3** |
+| board | 72.3 | **61.1** |
+| media | **64.7** | 71.9 |
+| rows | 49.0 | **26.0** |
+| grid | 49.5 | **29.8** |

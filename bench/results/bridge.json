@@ -1,17 +1,17 @@
 {
   "js": {
-    "withResult": 4.900000002235174,
-    "noResult": 4.649999998509884
+    "withResult": 4.750000014901161,
+    "noResult": 4.800000004470348
   },
   "wasm": {
-    "withResult": 83,
-    "noResult": 109,
-    "queued": 66,
-    "reentrant": 393
+    "withResult": 82,
+    "noResult": 97,
+    "queued": 65,
+    "reentrant": 424
   },
   "rust": {
-    "withResult": 74,
-    "noResult": 93,
-    "queued": 54
+    "withResult": 73,
+    "noResult": 94,
+    "queued": 53
   }
 }
