@@ -1,0 +1,636 @@
+// Wrappers for the browser APIs that most apps need: requests, storage,
+// files, the page, sockets. The router is in web_router.blood, workers in
+// web_worker.blood. Everything else is reachable by name through `scui.js`.
+//
+// Nothing here waits. What takes time ends in a message to `update`, and the
+// function that reads the answer in that message is named next to the one
+// that asked. During prerendering and in native tests none of these APIs
+// exist: calls fail with an error whose `is_unavailable()` is true, or
+// return the default they document.
+//
+// The objects are handles, valid until the batch they arrived in ends. To
+// use one in a later message, `scui.js.keep` or `scui.js.hold` its `object`.
+namespace scui.web
+
+fn text_of<M, P>(mut cx: scui.Cx<M, P>, o: scui.js.Object, name: str) -> str needs { scui.Sys } {
+    try {
+        scui.js.get_leaf(mut cx, o, name)?.text()?
+    } catch {
+        scui.js.Error { .. } => ""
+    }
+}
+
+fn number_of<M, P>(mut cx: scui.Cx<M, P>, o: scui.js.Object, name: str) -> f64 needs { scui.Sys } {
+    try {
+        scui.js.get_leaf(mut cx, o, name)?.number()?
+    } catch {
+        scui.js.Error { .. } => 0.0
+    }
+}
+
+fn bool_of<M, P>(mut cx: scui.Cx<M, P>, o: scui.js.Object, name: str) -> bool needs { scui.Sys } {
+    try {
+        scui.js.get_leaf(mut cx, o, name)?.bool()?
+    } catch {
+        scui.js.Error { .. } => false
+    }
+}
+
+fn object_of<M, P>(mut cx: scui.Cx<M, P>, o: scui.js.Object, name: str) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.get_leaf(mut cx, o, name)?.object()?
+}
+
+fn copy_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(data.len())
+    out.copy_from_slice(0, data, 0, data.len())
+    out
+}
+
+/// In a `done` message whose value is a buffer or a typed array: its bytes.
+pub fn bytes<M, P>(mut cx: scui.Cx<M, P>) -> Vec<u8> needs { scui.Sys } fails { scui.js.Error } {
+    let buffer = scui.js.argument(cx, 0).object()?
+    scui.js.bytes(mut cx, buffer)?
+}
+
+/// In a `done` message whose value is text.
+pub fn text<M, P>(cx: scui.Cx<M, P>) -> str fails { scui.js.Error } {
+    scui.js.argument(cx, 0).text()?
+}
+
+// ---- requests -----------------------------------------------------------------------------
+
+pub enum Body {
+    Empty
+    Text(str)
+    Bytes(Vec<u8>)
+    /// A `Blob`, `FormData`, stream or the like.
+    Object(scui.js.Object)
+}
+
+pub struct Pair {
+    pub name: str
+    pub value: str
+}
+
+/// A request being put together. Nothing happens until `send`.
+///
+///     let r = scui.web.fetch("/api/notes")
+///     r.method = "POST"
+///     r.body = .Text("hello")
+///     r.send(mut cx, .Saved, .SaveFailed)?
+pub struct Request {
+    pub url: str
+    pub method: str
+    pub headers: Vec<Pair>
+    pub body: Body
+    /// `RequestInit` options such as `credentials`, `cache` or `mode`.
+    pub options: Vec<Pair>
+}
+
+pub fn fetch(url: str) -> Request {
+    Request { url: url.clone(), method: "GET", headers: [], body: Body.Empty, options: [] }
+}
+
+pub fn Request.header(mut r: Request, name: str, value: str) {
+    r.headers.push(Pair { name: name.clone(), value: value.clone() })
+}
+
+pub fn Request.option(mut r: Request, name: str, value: str) {
+    r.options.push(Pair { name: name.clone(), value: value.clone() })
+}
+
+/// Send `text`, which is JSON, as the body. `std.json` writes it.
+pub fn Request.json(mut r: Request, text: str) {
+    r.header("content-type", "application/json")
+    r.body = Body.Text(text.clone())
+}
+
+/// Start the request. `done` is sent once the headers are there: `response`
+/// has the answer. `failed` is sent if there is none: `scui.js.caught` says
+/// why.
+///
+/// If the surrounding view, row, effect run or task goes away first, the
+/// request is aborted and neither message arrives.
+pub fn Request.send<M, P>(r: Request, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let controller = scui.js.construct_leaf(mut cx, scui.js.global(), "AbortController", [])?
+    let signal = scui.js.get_leaf(mut cx, controller, "signal")?
+    let headers: Vec<scui.js.Value> = []
+    for h in r.headers {
+        headers.push(scui.js.Value.List([scui.js.Value.Text(h.name.clone()), scui.js.Value.Text(h.value.clone())]))
+    }
+    let init: Vec<scui.js.Field> = []
+    init.push(scui.js.field("method", scui.js.Value.Text(r.method.clone())))
+    init.push(scui.js.field("headers", scui.js.Value.List(move headers)))
+    match r.body {
+        .Empty => {}
+        .Text(s) => init.push(scui.js.field("body", scui.js.Value.Text(s.clone())))
+        .Bytes(b) => init.push(scui.js.field("body", scui.js.Value.Bytes(b.clone())))
+        .Object(o) => init.push(scui.js.field("body", scui.js.Value.Object(o)))
+    }
+    init.push(scui.js.field("signal", move signal))
+    for o in r.options {
+        init.push(scui.js.field(o.name, scui.js.Value.Text(o.value.clone())))
+    }
+    let promise = scui.js.call_leaf(mut cx, scui.js.global(), "fetch", [scui.js.Value.Text(r.url.clone()), scui.js.Value.Record(move init)])?
+    scui.js.wait_or(mut cx, promise, move done, move failed, controller, "abort")?
+}
+
+/// The answer to a request.
+@derive(Copy, Eq, std.Default)
+pub struct Response {
+    pub object: scui.js.Object
+}
+
+/// In the `done` message of `send`.
+pub fn response<M, P>(cx: scui.Cx<M, P>) -> Response fails { scui.js.Error } {
+    Response { object: scui.js.argument(cx, 0).object()? }
+}
+
+pub fn Response.status<M, P>(r: Response, mut cx: scui.Cx<M, P>) -> u32 needs { scui.Sys } {
+    number_of(mut cx, r.object, "status").to_u64().to_u32()
+}
+
+/// The status is 200 to 299.
+pub fn Response.ok<M, P>(r: Response, mut cx: scui.Cx<M, P>) -> bool needs { scui.Sys } {
+    bool_of(mut cx, r.object, "ok")
+}
+
+pub fn Response.header<M, P>(r: Response, mut cx: scui.Cx<M, P>, name: str) -> Option<str> needs { scui.Sys } {
+    try {
+        let headers = object_of(mut cx, r.object, "headers")?
+        let value = scui.js.call_leaf(mut cx, headers, "get", [scui.js.Value.Text(name.clone())])?
+        match value {
+            .Text(s) => Option.Some(s.clone())
+            _ => Option.None
+        }
+    } catch {
+        scui.js.Error { .. } => Option.None
+    }
+}
+
+/// Read the body as text: `done` gets it, see `text`.
+pub fn Response.text<M, P>(r: Response, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, r.object, "text", [], move done, move failed)?
+}
+
+/// Read the body as bytes: in `done`, `bytes` has them.
+pub fn Response.bytes<M, P>(r: Response, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, r.object, "arrayBuffer", [], move done, move failed)?
+}
+
+/// Let the browser parse the body as JSON: `done` gets the JS value. To
+/// parse it here, take the `text` and use `std.json`.
+pub fn Response.json<M, P>(r: Response, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, r.object, "json", [], move done, move failed)?
+}
+
+/// To read the body piece by piece, as it arrives: ask this for each piece
+/// with `read`. Keep it for as long as that takes.
+pub fn Response.reader<M, P>(r: Response, mut cx: scui.Cx<M, P>) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    let body = object_of(mut cx, r.object, "body")?
+    scui.js.call_leaf(mut cx, body, "getReader", [])?.object()?
+}
+
+/// Ask for the next piece of a body: in `done`, `chunk` has it.
+pub fn read<M, P>(mut cx: scui.Cx<M, P>, reader: scui.js.Object, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, reader, "read", [], move done, move failed)?
+}
+
+/// In the `done` message of `read`: the piece, or `None` after the last one.
+pub fn chunk<M, P>(mut cx: scui.Cx<M, P>) -> Option<Vec<u8>> needs { scui.Sys } fails { scui.js.Error } {
+    let part = scui.js.argument(cx, 0).object()?
+    if scui.js.get_leaf(mut cx, part, "done")?.bool()? { return .None }
+    let value = object_of(mut cx, part, "value")?
+    .Some(scui.js.bytes(mut cx, value)?)
+}
+
+// ---- storage ------------------------------------------------------------------------------
+
+/// `localStorage`, kept until the user clears it, or `sessionStorage`, kept
+/// until the tab is closed.
+@derive(Copy, Eq)
+pub enum Store {
+    Local
+    Session
+}
+
+fn Store.object<M, P>(s: Store, mut cx: scui.Cx<M, P>) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    let name = match s {
+        .Local => "localStorage"
+        .Session => "sessionStorage"
+    }
+    object_of(mut cx, scui.js.global(), name)?
+}
+
+pub fn Store.get<M, P>(s: Store, mut cx: scui.Cx<M, P>, key: str) -> Option<str> needs { scui.Sys } {
+    try {
+        let storage = s.object(mut cx)?
+        let value = scui.js.call_leaf(mut cx, storage, "getItem", [scui.js.Value.Text(key.clone())])?
+        match value {
+            .Text(t) => Option.Some(t.clone())
+            _ => Option.None
+        }
+    } catch {
+        scui.js.Error { .. } => Option.None
+    }
+}
+
+/// Fails if the browser blocks storage, or when the quota is used up.
+pub fn Store.set<M, P>(s: Store, mut cx: scui.Cx<M, P>, key: str, value: str) needs { scui.Sys } fails { scui.js.Error } {
+    let storage = s.object(mut cx)?
+    let _ = scui.js.call_leaf(mut cx, storage, "setItem", [scui.js.Value.Text(key.clone()), scui.js.Value.Text(value.clone())])?
+}
+
+pub fn Store.remove<M, P>(s: Store, mut cx: scui.Cx<M, P>, key: str) needs { scui.Sys } {
+    try {
+        let storage = s.object(mut cx)?
+        let _ = scui.js.call_leaf(mut cx, storage, "removeItem", [scui.js.Value.Text(key.clone())])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+pub fn Store.keys<M, P>(s: Store, mut cx: scui.Cx<M, P>) -> Vec<str> needs { scui.Sys } {
+    let out: Vec<str> = []
+    try {
+        let storage = s.object(mut cx)?
+        let count = number_of(mut cx, storage, "length").to_u64()
+        for i in 0..count {
+            let key = scui.js.call_leaf(mut cx, storage, "key", [scui.js.Value.Number(i.to_f64())])?
+            if key is .Text(k) { out.push(k.clone()) }
+        }
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+    out
+}
+
+/// Text that is saved in `localStorage` and follows changes made in other
+/// tabs. Read `value` like any signal; change it with `set`.
+@derive(std.Default)
+pub struct Stored {
+    pub key: str
+    pub default: str
+    pub value: scui.Signal<str>
+}
+
+/// `changed` is sent when another tab changes it: answer with `Stored.changed`.
+pub fn stored<M, P>(mut cx: scui.Cx<M, P>, key: str, default: str, move changed: M) -> Stored needs { scui.Sys } {
+    let saved = Store.Local.get(mut cx, key)
+    let text = saved ?? default.clone()
+    scui.js.listen(mut cx, scui.js.global(), "storage", move changed)
+    Stored { key: key.clone(), default: default.clone(), value: cx.signal(move text) }
+}
+
+pub fn Stored.set<M, P>(mut s: Stored, mut cx: scui.Cx<M, P>, text: str) needs { scui.Sys } {
+    s.value.set(mut cx, text.clone())
+    try {
+        Store.Local.set(mut cx, s.key, text)?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+/// The text is no longer needed: its signal goes away. The saved value stays.
+pub fn Stored.forget<M, P>(s: Stored, mut cx: scui.Cx<M, P>) {
+    cx.dispose(s.value.id, cx.version_of(s.value.id))
+}
+
+/// In the `changed` message: take over what the other tab wrote.
+pub fn Stored.changed<M, P>(mut s: Stored, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    let .Object(event) = scui.js.argument(cx, 0) else { return }
+    if text_of(mut cx, event, "key") != s.key { return }
+    let new = try {
+        scui.js.get_leaf(mut cx, event, "newValue")?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let text = match new {
+        .Text(t) => t.clone()
+        _ => s.default.clone()
+    }
+    s.value.set(mut cx, move text)
+}
+
+// ---- files --------------------------------------------------------------------------------
+
+/// A file the user picked or dropped, or any other `Blob`.
+@derive(Copy, Eq, std.Default)
+pub struct File {
+    pub object: scui.js.Object
+}
+
+/// Make one from memory.
+pub fn file<M, P>(mut cx: scui.Cx<M, P>, name: str, mime: str, contents: [u8]) -> File needs { scui.Sys } fails { scui.js.Error } {
+    let parts = scui.js.Value.List([scui.js.Value.Bytes(copy_of(contents))])
+    let options = scui.js.Value.Record([scui.js.field("type", scui.js.Value.Text(mime.clone()))])
+    File { object: scui.js.construct_leaf(mut cx, scui.js.global(), "File", [parts, scui.js.Value.Text(name.clone()), options])? }
+}
+
+pub fn File.name<M, P>(f: File, mut cx: scui.Cx<M, P>) -> str needs { scui.Sys } {
+    text_of(mut cx, f.object, "name")
+}
+
+pub fn File.size<M, P>(f: File, mut cx: scui.Cx<M, P>) -> u64 needs { scui.Sys } {
+    number_of(mut cx, f.object, "size").to_u64()
+}
+
+/// The MIME type, or an empty string if it is not known.
+pub fn File.mime<M, P>(f: File, mut cx: scui.Cx<M, P>) -> str needs { scui.Sys } {
+    text_of(mut cx, f.object, "type")
+}
+
+/// Read it as text: `done` gets it, see `text`.
+pub fn File.text<M, P>(f: File, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, f.object, "text", [], move done, move failed)?
+}
+
+/// Read it: in `done`, `bytes` has the contents.
+pub fn File.bytes<M, P>(f: File, mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.call_then_leaf(mut cx, f.object, "arrayBuffer", [], move done, move failed)?
+}
+
+/// Bytes `start..end`, without reading the rest.
+pub fn File.slice<M, P>(f: File, mut cx: scui.Cx<M, P>, start: u64, end: u64) -> File needs { scui.Sys } fails { scui.js.Error } {
+    File { object: scui.js.call_leaf(mut cx, f.object, "slice", [scui.js.Value.Number(start.to_f64()), scui.js.Value.Number(end.to_f64())])?.object()? }
+}
+
+/// A URL for this file, for use in `src` or `href`. It keeps the file in
+/// memory until `revoke`.
+pub fn File.url<M, P>(f: File, mut cx: scui.Cx<M, P>) -> str needs { scui.Sys } fails { scui.js.Error } {
+    let urls = object_of(mut cx, scui.js.global(), "URL")?
+    scui.js.call_leaf(mut cx, urls, "createObjectURL", [scui.js.Value.Object(f.object)])?.text()?
+}
+
+pub fn revoke<M, P>(mut cx: scui.Cx<M, P>, url: str) needs { scui.Sys } {
+    try {
+        let urls = object_of(mut cx, scui.js.global(), "URL")?
+        let _ = scui.js.call_leaf(mut cx, urls, "revokeObjectURL", [scui.js.Value.Text(url.clone())])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+fn file_list<M, P>(mut cx: scui.Cx<M, P>, list: scui.js.Object) -> Vec<File> needs { scui.Sys } {
+    let out: Vec<File> = []
+    let count = number_of(mut cx, list, "length").to_u64()
+    for i in 0..count {
+        let item = try {
+            scui.js.get_key_leaf(mut cx, list, scui.js.Value.Number(i.to_f64()))?
+        } catch {
+            scui.js.Error { .. } => scui.js.Value.Null
+        }
+        if item is .Object(o) { out.push(File { object: o }) }
+    }
+    out
+}
+
+/// The files chosen in the `<input type="file">` that `cx.mark(key)` marked.
+pub fn selected_files<M, P>(mut cx: scui.Cx<M, P>, key: u32) -> Vec<File> needs { scui.Sys } {
+    try {
+        let input = scui.js.element(mut cx, key)?
+        let list = object_of(mut cx, input, "files")?
+        file_list(mut cx, list)
+    } catch {
+        scui.js.Error { .. } => []
+    }
+}
+
+/// The files dropped on the page, from the JS event of a `drop`.
+pub fn dropped_files<M, P>(mut cx: scui.Cx<M, P>, event: scui.js.Object) -> Vec<File> needs { scui.Sys } {
+    try {
+        let transfer = object_of(mut cx, event, "dataTransfer")?
+        let list = object_of(mut cx, transfer, "files")?
+        file_list(mut cx, list)
+    } catch {
+        scui.js.Error { .. } => []
+    }
+}
+
+/// Save data to the user's computer.
+pub fn download<M, P>(mut cx: scui.Cx<M, P>, name: str, mime: str, contents: [u8]) needs { scui.Sys } fails { scui.js.Error } {
+    let made = file(mut cx, name, mime, contents)?
+    let url = made.url(mut cx)?
+    let document = object_of(mut cx, scui.js.global(), "document")?
+    let link = scui.js.call_leaf(mut cx, document, "createElement", [scui.js.Value.Text("a")])?.object()?
+    let _ = scui.js.call_leaf(mut cx, link, "setAttribute", [scui.js.Value.Text("href"), scui.js.Value.Text(url.clone())])?
+    let _ = scui.js.call_leaf(mut cx, link, "setAttribute", [scui.js.Value.Text("download"), scui.js.Value.Text(name.clone())])?
+    // The link is in no document, so its click reaches no handler of the app.
+    let _ = scui.js.call_leaf(mut cx, link, "click", [])?
+    // Some browsers read the file only a little later. The browser itself
+    // lets go of it then: the view that asked may be gone.
+    let urls = object_of(mut cx, scui.js.global(), "URL")?
+    let revoke = scui.js.get_leaf(mut cx, urls, "revokeObjectURL")?
+    let _ = scui.js.call_leaf(mut cx, scui.js.global(), "setTimeout", [revoke, scui.js.Value.Number(60000.0), scui.js.Value.Text(url)])?
+}
+
+// ---- the page -----------------------------------------------------------------------------
+
+pub fn set_title<M, P>(mut cx: scui.Cx<M, P>, title: str) needs { scui.Sys } {
+    try {
+        let document = object_of(mut cx, scui.js.global(), "document")?
+        scui.js.set_leaf(mut cx, document, "title", scui.js.Value.Text(title.clone()))?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+fn clipboard<M, P>(mut cx: scui.Cx<M, P>) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    let navigator = object_of(mut cx, scui.js.global(), "navigator")?
+    object_of(mut cx, navigator, "clipboard")?
+}
+
+/// Needs a user action, such as a click, shortly before.
+pub fn clipboard_write<M, P>(mut cx: scui.Cx<M, P>, text: str, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let board = clipboard(mut cx)?
+    scui.js.call_then_leaf(mut cx, board, "writeText", [scui.js.Value.Text(text.clone())], move done, move failed)?
+}
+
+/// The browser may ask the user for permission. `done` gets the text.
+pub fn clipboard_read<M, P>(mut cx: scui.Cx<M, P>, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let board = clipboard(mut cx)?
+    scui.js.call_then_leaf(mut cx, board, "readText", [], move done, move failed)?
+}
+
+/// Whether a media query such as `(prefers-color-scheme: dark)` matches now.
+/// `changed` is sent when that changes: `media_matches` has the new answer.
+pub fn media_query<M, P>(mut cx: scui.Cx<M, P>, query: str, move changed: M) -> bool needs { scui.Sys } {
+    let found = try {
+        scui.js.call_leaf(mut cx, scui.js.global(), "matchMedia", [scui.js.Value.Text(query.clone())])?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Object(list) = found else { return false }
+    scui.js.listen(mut cx, list, "change", move changed)
+    bool_of(mut cx, list, "matches")
+}
+
+/// In the `changed` message of `media_query`.
+pub fn media_matches<M, P>(mut cx: scui.Cx<M, P>) -> bool needs { scui.Sys } {
+    let .Object(event) = scui.js.argument(cx, 0) else { return false }
+    bool_of(mut cx, event, "matches")
+}
+
+/// Whether the tab is in the foreground.
+pub fn page_visible<M, P>(mut cx: scui.Cx<M, P>) -> bool needs { scui.Sys } {
+    try {
+        let document = object_of(mut cx, scui.js.global(), "document")?
+        text_of(mut cx, document, "visibilityState") != "hidden"
+    } catch {
+        scui.js.Error { .. } => true
+    }
+}
+
+/// `changed` is sent when the tab comes to the foreground or leaves it.
+pub fn on_visibility<M, P>(mut cx: scui.Cx<M, P>, move changed: M) needs { scui.Sys } {
+    let found = try {
+        scui.js.get_leaf(mut cx, scui.js.global(), "document")?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Object(document) = found else { return }
+    scui.js.listen(mut cx, document, "visibilitychange", move changed)
+}
+
+@derive(Copy, Eq, std.Default)
+pub struct Size {
+    pub width: f64
+    pub height: f64
+}
+
+/// Width and height of the window's viewport, in CSS pixels.
+pub fn viewport_size<M, P>(mut cx: scui.Cx<M, P>) -> Size needs { scui.Sys } {
+    Size { width: number_of(mut cx, scui.js.global(), "innerWidth"), height: number_of(mut cx, scui.js.global(), "innerHeight") }
+}
+
+/// `changed` is sent when the viewport's size changes.
+pub fn on_resize<M, P>(mut cx: scui.Cx<M, P>, move changed: M) needs { scui.Sys } {
+    scui.js.listen(mut cx, scui.js.global(), "resize", move changed)
+}
+
+/// Watch the element that `cx.mark(key)` marked with one of the `*Observer`
+/// classes, for as long as the surrounding view lives.
+fn observe<M, P>(mut cx: scui.Cx<M, P>, class: str, key: u32, move changed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let c = scui.js.callback(mut cx, move changed)
+    let observer = scui.js.construct_leaf(mut cx, scui.js.global(), class, [scui.js.Value.Callback(c)])?
+    let _ = scui.js.call_leaf(mut cx, observer, "observe", [scui.js.Value.Node(key)])?
+    let _ = scui.js.finally(mut cx, observer, "disconnect")
+}
+
+/// The last of the entries an observer reports.
+fn observed<M, P>(mut cx: scui.Cx<M, P>) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    let entries = scui.js.argument(cx, 0).object()?
+    scui.js.call_leaf(mut cx, entries, "at", [scui.js.Value.Number(-1.0)])?.object()?
+}
+
+/// Follow the content size of an element: `changed` is sent now and whenever
+/// it changes, and `observed_size` has it. The element has to exist: call
+/// this from a `cx.after_update` message.
+pub fn observe_size<M, P>(mut cx: scui.Cx<M, P>, key: u32, move changed: M) needs { scui.Sys } fails { scui.js.Error } {
+    observe(mut cx, "ResizeObserver", key, move changed)?
+}
+
+/// In the `changed` message of `observe_size`.
+pub fn observed_size<M, P>(mut cx: scui.Cx<M, P>) -> Size needs { scui.Sys } {
+    try {
+        let entry = observed(mut cx)?
+        let rect = object_of(mut cx, entry, "contentRect")?
+        Size { width: number_of(mut cx, rect, "width"), height: number_of(mut cx, rect, "height") }
+    } catch {
+        scui.js.Error { .. } => Size { width: 0.0, height: 0.0 }
+    }
+}
+
+/// Follow whether any part of an element is scrolled into view: `changed` is
+/// sent now and whenever that changes, and `observed_visible` has the answer.
+/// Call this from a `cx.after_update` message.
+pub fn observe_visible<M, P>(mut cx: scui.Cx<M, P>, key: u32, move changed: M) needs { scui.Sys } fails { scui.js.Error } {
+    observe(mut cx, "IntersectionObserver", key, move changed)?
+}
+
+/// In the `changed` message of `observe_visible`.
+pub fn observed_visible<M, P>(mut cx: scui.Cx<M, P>) -> bool needs { scui.Sys } {
+    try {
+        let entry = observed(mut cx)?
+        bool_of(mut cx, entry, "isIntersecting")
+    } catch {
+        scui.js.Error { .. } => false
+    }
+}
+
+// ---- sockets ------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Closed {
+    pub code: u32
+    pub reason: str
+    /// False if the connection was lost.
+    pub clean: bool
+}
+
+@derive(Eq)
+pub enum SocketEvent {
+    Open
+    Text(str)
+    Binary(Vec<u8>)
+    /// The last event.
+    Closed(Closed)
+}
+
+/// A WebSocket. Closed when the view, row, effect run or task that opened
+/// it goes away.
+@derive(Copy, Eq, std.Default)
+pub struct Socket {
+    pub object: scui.js.Object
+}
+
+/// `event` is sent for everything that happens: `socket_event` says what.
+pub fn connect<M: std.Clone, P>(mut cx: scui.Cx<M, P>, url: str, move event: M) -> Socket needs { scui.Sys } fails { scui.js.Error } {
+    let socket = scui.js.construct_leaf(mut cx, scui.js.global(), "WebSocket", [scui.js.Value.Text(url.clone())])?
+    scui.js.begin(mut cx, false)
+    scui.js.arg_text(mut cx, "arraybuffer")
+    let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_SET, socket, "binaryType")?
+    scui.js.listen(mut cx, socket, "open", event.clone())
+    scui.js.listen(mut cx, socket, "message", event.clone())
+    scui.js.listen(mut cx, socket, "close", move event)
+    let _ = scui.js.finally(mut cx, socket, "close")
+    Socket { object: socket }
+}
+
+/// In the `event` message of `connect`.
+pub fn socket_event<M, P>(mut cx: scui.Cx<M, P>) -> SocketEvent needs { scui.Sys } fails { scui.js.Error } {
+    let event = scui.js.argument(cx, 0).object()?
+    let kind = text_of(mut cx, event, "type")
+    if kind == "open" { return SocketEvent.Open }
+    if kind == "close" {
+        let code = number_of(mut cx, event, "code").to_u64().to_u32()
+        let reason = text_of(mut cx, event, "reason")
+        return SocketEvent.Closed(Closed { code, reason, clean: bool_of(mut cx, event, "wasClean") })
+    }
+    let data = scui.js.get_leaf(mut cx, event, "data")?
+    match data {
+        .Text(s) => SocketEvent.Text(s.clone())
+        .Object(o) => SocketEvent.Binary(scui.js.bytes(mut cx, o)?)
+        _ => fail scui.js.error("TypeError", "a socket message that is neither text nor bytes")
+    }
+}
+
+/// Fails unless the socket is open.
+pub fn Socket.send<M, P>(s: Socket, mut cx: scui.Cx<M, P>, text: str) needs { scui.Sys } fails { scui.js.Error } {
+    let _ = scui.js.call_leaf(mut cx, s.object, "send", [scui.js.Value.Text(text.clone())])?
+}
+
+pub fn Socket.send_bytes<M, P>(s: Socket, mut cx: scui.Cx<M, P>, data: [u8]) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.begin(mut cx, false)
+    // The browser copies what it sends before the call returns.
+    scui.js.arg_bytes(mut cx, data, true)
+    let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_CALL, s.object, "send")?
+}
+
+pub fn Socket.close<M, P>(s: Socket, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    try {
+        let _ = scui.js.call_leaf(mut cx, s.object, "close", [])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}

@@ -1,0 +1,164 @@
+// WebGPU: the same particles as instanced quads. Falls back to a message where
+// the browser has no WebGPU.
+namespace media
+
+const SHADER: str = "\nstruct Out { @builtin(position) position: vec4f, @location(0) color: vec3f }\n\n@vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) particle: vec4f) -> Out {\n    let corner = vec2f(f32(i & 1u), f32(i >> 1u)) * vec2f(0.006, 0.01);\n    var out: Out;\n    out.position = vec4f(particle.xy * 2.0 - 1.0 + corner, 0.0, 1.0);\n    out.color = vec3f(0.9, particle.x, particle.y);\n    return out;\n}\n@fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.color, 1.0); }"
+
+// GPUBufferUsage.
+const USAGE_COPY_DST: f64 = 8.0
+const USAGE_VERTEX: f64 = 32.0
+
+@derive(Copy, std.Default)
+pub struct Renderer {
+    pub gpu: scui.js.Object
+    pub device: scui.js.Object
+    pub queue: scui.js.Object
+    pub context: scui.js.Object
+    pub pipeline: scui.js.Object
+    pub buffer: scui.js.Object
+    pub frames: scui.Timer
+}
+
+fn record(move fields: Vec<scui.js.Field>) -> scui.js.Value {
+    scui.js.Value.Record(move fields)
+}
+
+/// Setting up takes two promises: the steps are `start_gpu`, `gpu_adapter` and
+/// `gpu_device`, each run when the one before has its answer.
+fn start_gpu(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    try {
+        let navigator = scui.js.get(mut m, mut cx, scui.js.global(), "navigator")?.object()?
+        if !scui.js.has(mut cx, navigator, "gpu") { fail scui.js.error("NotSupported", "this browser has no WebGPU") }
+        let gpu = scui.js.get(mut m, mut cx, navigator, "gpu")?.object()?
+        scui.js.keep(mut cx, gpu)
+        m.gpu.gpu = gpu
+        scui.js.call_then(mut m, mut cx, gpu, "requestAdapter", [], .GpuAdapter, .GpuFailed)?
+    } catch {
+        e => m.gpu_status.set(mut cx, e.text())
+    }
+}
+
+fn gpu_adapter(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let found = scui.js.argument(cx, 0)
+    try {
+        if found.is_nullish() { fail scui.js.error("NotSupported", "no graphics adapter") }
+        let adapter = found.object()?
+        scui.js.call_then(mut m, mut cx, adapter, "requestDevice", [], .GpuDevice, .GpuFailed)?
+    } catch {
+        e => m.gpu_status.set(mut cx, e.text())
+    }
+}
+
+fn setup_gpu(mut m: Model, mut cx: scui.Cx<Msg, Part>, device: scui.js.Object) needs { scui.Sys } fails { scui.js.Error } {
+    let gpu = m.gpu.gpu
+    let format = scui.js.call(mut m, mut cx, gpu, "getPreferredCanvasFormat", [])?.text()?
+    let canvas = scui.js.element(mut cx, E_CANVAS_GPU)?
+    let context = scui.js.call(mut m, mut cx, canvas, "getContext", [.Text("webgpu")])?.object()?
+    let configuration = record([scui.js.field("device", .Object(device)), scui.js.field("format", .Text(format.clone()))])
+    scui.js.run(mut m, mut cx, context, "configure", [configuration])?
+
+    let code = record([scui.js.field("code", .Text(SHADER))])
+    let module = scui.js.call(mut m, mut cx, device, "createShaderModule", [code])?.object()?
+    let attribute = record([
+        scui.js.field("format", .Text("float32x4")),
+        scui.js.field("offset", .Number(0.0)),
+        scui.js.field("shaderLocation", .Number(0.0)),
+    ])
+    let particle = record([
+        scui.js.field("arrayStride", .Number(16.0)),
+        scui.js.field("attributes", .List([attribute])),
+        scui.js.field("stepMode", .Text("instance")),
+    ])
+    let vertex = record([scui.js.field("module", .Object(module)), scui.js.field("buffers", .List([particle]))])
+    let target = record([scui.js.field("format", .Text(format.clone()))])
+    let fragment = record([scui.js.field("targets", .List([target])), scui.js.field("module", .Object(module))])
+    let primitive = record([scui.js.field("topology", .Text("triangle-strip"))])
+    let description = record([
+        scui.js.field("vertex", move vertex),
+        scui.js.field("layout", .Text("auto")),
+        scui.js.field("fragment", move fragment),
+        scui.js.field("primitive", move primitive),
+    ])
+    let pipeline = scui.js.call(mut m, mut cx, device, "createRenderPipeline", [description])?.object()?
+    let size = record([
+        scui.js.field("size", .Number(COUNT.to_f64() * 16.0)),
+        scui.js.field("usage", .Number(USAGE_VERTEX + USAGE_COPY_DST)),
+    ])
+    let buffer = scui.js.call(mut m, mut cx, device, "createBuffer", [size])?.object()?
+    let queue = scui.js.get(mut m, mut cx, device, "queue")?.object()?
+    scui.js.keep(mut cx, device)
+    scui.js.keep(mut cx, queue)
+    scui.js.keep(mut cx, context)
+    scui.js.keep(mut cx, pipeline)
+    scui.js.keep(mut cx, buffer)
+    m.gpu.device = device
+    m.gpu.queue = queue
+    m.gpu.context = context
+    m.gpu.pipeline = pipeline
+    m.gpu.buffer = buffer
+}
+
+fn gpu_device(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let found = scui.js.argument(cx, 0)
+    try {
+        let device = found.object()?
+        setup_gpu(mut m, mut cx, device)?
+        m.gpu_status.set(mut cx, "${COUNT} particles")
+        // Mistakes in the use of WebGPU are events, not exceptions.
+        scui.js.listen(mut cx, device, "uncapturederror", .GpuError)
+        m.gpu.frames = cx.frames(.FrameGpu)
+    } catch {
+        e => m.gpu_status.set(mut cx, e.text())
+    }
+}
+
+fn gpu_error(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let event = scui.js.argument(cx, 0)
+    let message = try {
+        let target = event.object()?
+        let error = scui.js.get(mut m, mut cx, target, "error")?.object()?
+        scui.js.get(mut m, mut cx, error, "message")?.text()?
+    } catch {
+        scui.js.Error { .. } => ""
+    }
+    m.gpu_status.set(mut cx, move message)
+}
+
+fn draw_gpu(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let r = m.gpu
+    scui.js.begin(mut cx, false)
+    scui.js.arg_object(mut cx, r.buffer)
+    scui.js.arg_number(mut cx, 0.0)
+    scui.js.arg_f32s(mut cx, m.gpu_particles.all, true)
+    let _ = scui.js.invoke(mut m, mut cx, scui.INVOKE_CALL, r.queue, "writeBuffer")?
+    let texture = scui.js.call(mut m, mut cx, r.context, "getCurrentTexture", [])?.object()?
+    let target = scui.js.call(mut m, mut cx, texture, "createView", [])?.object()?
+    let attachment = record([
+        scui.js.field("view", .Object(target)),
+        scui.js.field("loadOp", .Text("clear")),
+        scui.js.field("storeOp", .Text("store")),
+        scui.js.field("clearValue", .List([.Number(0.05), .Number(0.07), .Number(0.09), .Number(1.0)])),
+    ])
+    let encoder = scui.js.call(mut m, mut cx, r.device, "createCommandEncoder", [])?.object()?
+    let pass_description = record([scui.js.field("colorAttachments", .List([attachment]))])
+    let pass = scui.js.call(mut m, mut cx, encoder, "beginRenderPass", [pass_description])?.object()?
+    scui.js.run(mut m, mut cx, pass, "setPipeline", [.Object(r.pipeline)])?
+    scui.js.run(mut m, mut cx, pass, "setVertexBuffer", [.Number(0.0), .Object(r.buffer)])?
+    scui.js.run_numbers(mut cx, pass, "draw", [4.0, COUNT.to_f64()])?
+    scui.js.run(mut m, mut cx, pass, "end", [])?
+    let commands = scui.js.call(mut m, mut cx, encoder, "finish", [])?.object()?
+    scui.js.run(mut m, mut cx, r.queue, "submit", [.List([.Object(commands)])])?
+}
+
+fn frame_gpu(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    m.gpu_particles.step()
+    try {
+        draw_gpu(mut m, mut cx)?
+    } catch {
+        e => {
+            // The first failure ends it.
+            cx.cancel(m.gpu.frames)
+            m.gpu_status.set(mut cx, e.text())
+        }
+    }
+}

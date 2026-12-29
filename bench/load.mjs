@@ -16,16 +16,21 @@ import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from '../bin/serve.mjs';
 import { build } from '../bin/build.mjs';
-import { buildAll } from './build.mjs';
+import { buildRust, RUST_NAME } from './baseline.mjs';
+import { buildAll, RUST } from './build.mjs';
 
 const ROOT = join(import.meta.dirname, '..');
 const BARE = 'super-crunch-ui, not prerendered';
 const SHIPPED = 'super-crunch-ui, prerendered';
+// The Rust implementation this one was converted from: see `bench/baseline.mjs`.
+const RUST_BARE = `${RUST_NAME}, not prerendered`;
+const RUST_SHIPPED = `${RUST_NAME}, prerendered`;
+const directory = (name) => (name === RUST_NAME ? RUST : name);
 // `ready` runs in the page before anything else and sets `window.ready_`.
 const APPS = {
   tracker: {
-    versions: ['super-crunch-ui', BARE, 'solid', 'react'],
-    other: { name: BARE, prerender: false },
+    versions: ['super-crunch-ui', BARE, RUST_NAME, RUST_BARE, 'solid', 'react'],
+    other: { name: BARE, rust: RUST_BARE, prerender: false },
     viewport: { width: 1440, height: 900 },
     // Keeps clicking "Next" whenever the page changes, until that has an effect.
     // A prerendered page has the button long before it does anything.
@@ -43,8 +48,8 @@ const APPS = {
     },
   },
   grid: {
-    versions: ['vanilla', 'super-crunch-ui', SHIPPED, 'solid', 'react'],
-    other: { name: SHIPPED, prerender: true },
+    versions: ['vanilla', 'super-crunch-ui', SHIPPED, RUST_NAME, RUST_SHIPPED, 'solid', 'react'],
+    other: { name: SHIPPED, rust: RUST_SHIPPED, prerender: true },
     viewport: { width: 1000, height: 1000 },
     // The apps change boxes every frame, so the first change after the grid
     // exists proves that the code runs.
@@ -71,8 +76,9 @@ const ROUNDS = 7;
 
 const out = await buildAll(NAMES);
 for (const app of NAMES) {
-  const { name, prerender } = APPS[app].other;
+  const { name, rust, prerender } = APPS[app].other;
   await build(join(ROOT, 'examples', app), { out: join(out, app, name), prerender });
+  await buildRust(app, { out: join(out, app, rust), prerender });
 }
 
 const server = await serve(out);
@@ -92,7 +98,7 @@ for (let round = 0; round < ROUNDS; round++) {
       let bytes = 0;
       cdp.on('Network.loadingFinished', (e) => { bytes += e.encodedDataLength; });
       await page.addInitScript(watch);
-      await page.goto(`${server.url}${app}/${encodeURIComponent(name)}/`);
+      await page.goto(`${server.url}${app}/${encodeURIComponent(directory(name))}/`);
       const ready = await page.evaluate(() => window.ready_);
       const painted = await page.evaluate(() => new Promise((done) => {
         new PerformanceObserver((list) => {

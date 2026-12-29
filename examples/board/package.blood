@@ -1,0 +1,8 @@
+/// A task board. It exists to exercise the framework.
+Package {
+    name: "board"
+    version: "0.1.0"
+    entry: "board.ww_start"
+    deps: [Dep { name: "scui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["ww_*"] }
+}

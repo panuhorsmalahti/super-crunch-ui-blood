@@ -1,0 +1,106 @@
+// The binary protocol between a wasm module and the JS runtime.
+//
+// A batch is a stream of `u32` words plus one UTF-8 string heap. Every `str`
+// operand is a single word holding the string's length in UTF-16 code units;
+// the contents are consumed from the heap strictly in order. That lets JS
+// decode the whole heap with one call and slice it by index.
+//
+// Nothing here is specific to Blood. See `PROTOCOL.md`; `js/index.js` holds the
+// other copy of these constants, and `ABI_VERSION` must change with them.
+namespace scui
+
+pub const ABI_VERSION: u32 = 2
+
+/// The element the app is mounted in.
+pub const ROOT: u32 = 0
+/// An empty text node at the end of the root. All insertion is "before a node".
+pub const ROOT_ANCHOR: u32 = 1
+pub const FIRST_FREE_ID: u32 = 2
+
+pub const OP_DEF_NAME: u32 = 1 // name, str
+pub const OP_DEF_TEMPLATE: u32 = 2 // template, word count, template words...
+pub const OP_CLONE: u32 = 3 // template, base id
+pub const OP_SET_TEXT: u32 = 4 // node, str
+pub const OP_SET_ATTR: u32 = 5 // node, name, str
+pub const OP_DEL_ATTR: u32 = 6 // node, name
+pub const OP_SET_PROP_STR: u32 = 7 // node, name, str
+pub const OP_SET_PROP_BOOL: u32 = 8 // node, name, 0|1
+pub const OP_TOGGLE_CLASS: u32 = 9 // node, name, 0|1
+pub const OP_SET_STYLE: u32 = 10 // node, name, str (empty removes)
+pub const OP_LISTEN: u32 = 11 // node, event name, handler
+pub const OP_INSERT: u32 = 12 // node, before
+pub const OP_REMOVE: u32 = 13 // node
+pub const OP_MOVE_RANGE: u32 = 14 // first, last, before
+pub const OP_REMOVE_RANGE: u32 = 15 // first, last
+pub const OP_CLEAR: u32 = 16 // anchor: remove all of its siblings
+pub const OP_FOCUS: u32 = 17 // node, 0|1 (select contents)
+pub const OP_FREE: u32 = 18 // base id, count
+pub const OP_INVOKE: u32 = 19 // invoke op, target, name pointer, name length, arg words, args...
+pub const OP_RELEASE: u32 = 20 // release kind, id
+pub const OP_OPAQUE: u32 = 21 // node: its contents belong to other code
+pub const OP_ONLY_CLASS: u32 = 22 // node, name, 0|1: the element's one possible class
+
+// Words inside `DEF_TEMPLATE`. Bound nodes get ids `base`, `base + 1`, ... in
+// document order.
+pub const TMPL_OPEN: u32 = 1 // namespace (0 html, 1 svg, 2 mathml), str tag
+pub const TMPL_ATTR: u32 = 2 // str name, str value
+pub const TMPL_TEXT: u32 = 3 // str
+pub const TMPL_HOLE: u32 = 4 // empty text node, bound
+pub const TMPL_BIND: u32 = 5 // bind the innermost open node
+pub const TMPL_CLOSE: u32 = 6
+pub const TMPL_FRAGMENT: u32 = 7 // open a document fragment
+
+/// Fixed part of the event record, in bytes. Handler ids follow it, then the
+/// UTF-8 bytes of `key` and `value`.
+pub const EVENT_HEADER: u32 = 64
+
+pub const EVENT_CTRL: u32 = 1
+pub const EVENT_SHIFT: u32 = 2
+pub const EVENT_ALT: u32 = 4
+pub const EVENT_META: u32 = 8
+pub const EVENT_CHECKED: u32 = 16
+pub const EVENT_REPEAT: u32 = 32
+
+pub const DISPATCH_PREVENT_DEFAULT: u32 = 1
+pub const DISPATCH_STOP_PROPAGATION: u32 = 2
+
+// Access to JS objects: `ww.js_invoke`, and `OP_INVOKE` for queued calls.
+pub const INVOKE_GET: u32 = 0 // target[name]
+pub const INVOKE_SET: u32 = 1 // target[name] = arg 0
+pub const INVOKE_CALL: u32 = 2 // target[name](...args)
+pub const INVOKE_NEW: u32 = 3 // new target[name](...args)
+pub const INVOKE_APPLY: u32 = 4 // target(...args)
+pub const INVOKE_INSTANCE_OF: u32 = 5 // target instanceof globalThis[name]
+pub const INVOKE_HAS: u32 = 6 // name in target
+pub const INVOKE_GET_KEY: u32 = 7 // target[arg 0]
+pub const INVOKE_SET_KEY: u32 = 8 // target[arg 0] = arg 1
+pub const INVOKE_DELETE: u32 = 9 // delete target[arg 0]
+
+// Tagged values. In a synchronous call, strings and typed arrays point into
+// wasm memory. In a queued one, strings are in the batch's string heap and
+// typed arrays follow inline, because their memory may be gone by then.
+pub const VALUE_UNDEFINED: u32 = 0
+pub const VALUE_NULL: u32 = 1
+pub const VALUE_FALSE: u32 = 2
+pub const VALUE_TRUE: u32 = 3
+pub const VALUE_INT: u32 = 4 // i32
+pub const VALUE_NUMBER: u32 = 5 // f64: low word, high word
+pub const VALUE_STRING: u32 = 6 // pointer, byte length | str
+pub const VALUE_OBJECT: u32 = 7 // handle
+pub const VALUE_CALLBACK: u32 = 8 // callback id
+pub const VALUE_NODE: u32 = 9 // DOM node id
+pub const VALUE_TYPED: u32 = 10 // kind, pointer, elements | kind, bytes, words...
+pub const VALUE_ARRAY: u32 = 11 // count, values...
+pub const VALUE_RECORD: u32 = 12 // count, (STATIC key, value)...
+pub const VALUE_BIGINT: u32 = 13 // i64: low word, high word
+pub const VALUE_STATIC: u32 = 14 // pointer, byte length; JS caches the string
+pub const VALUE_MISSING: u32 = 15 // an optional argument left out; dropped at the end
+
+pub const RELEASE_OBJECT: u32 = 0
+pub const RELEASE_CALLBACK: u32 = 1
+
+// Timers of `ww.timer_start`.
+pub const TIMER_TIMEOUT: u32 = 0
+pub const TIMER_INTERVAL: u32 = 1
+pub const TIMER_FRAME: u32 = 2
+pub const TIMER_FRAMES: u32 = 3

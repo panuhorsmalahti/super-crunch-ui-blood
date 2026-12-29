@@ -1,0 +1,42 @@
+// Work that can be dropped before it is finished.
+namespace scui
+
+/// Requests, timers and waits that belong together and can be cancelled
+/// together: a search as the user types, data for the page that is shown.
+/// Everything started between `begin` and `end` is part of the task. When it
+/// is cancelled, or begun again, timers stop, promises are no longer waited
+/// for, requests are aborted, and none of their messages arrive.
+///
+/// It also ends with the view, row or effect run in which it was begun.
+@derive(Copy, Eq, std.Default)
+pub struct Task {
+    pub scope: u32 = NIL
+    pub version: u32 = 0
+}
+
+/// Cancel what the task was doing and start over. Give what this returns to `end`.
+pub fn Task.begin<M, P>(mut t: Task, mut cx: Cx<M, P>) -> Context {
+    cx.dispose(t.scope, t.version)
+    t.scope = cx.create(K_SCOPE, CLEAN, 0, 0)
+    t.version = cx.nodes[t.scope].version
+    cx.enter(t.scope, t.version, NIL)
+}
+
+/// Add to the task without cancelling what it is doing.
+pub fn Task.resume<M, P>(mut t: Task, mut cx: Cx<M, P>) -> Context {
+    if !cx.alive(t.scope, t.version) { return t.begin(mut cx) }
+    cx.enter(t.scope, t.version, NIL)
+}
+
+pub fn Task.end<M, P>(t: Task, mut cx: Cx<M, P>, saved: Context) {
+    cx.leave(saved)
+}
+
+pub fn Task.cancel<M, P>(mut t: Task, mut cx: Cx<M, P>) {
+    cx.dispose(t.scope, t.version)
+    t.scope = NIL
+}
+
+pub fn Task.running<M, P>(t: Task, cx: Cx<M, P>) -> bool {
+    t.scope != NIL && cx.alive(t.scope, t.version)
+}

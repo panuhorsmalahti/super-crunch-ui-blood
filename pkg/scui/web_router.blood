@@ -1,0 +1,300 @@
+// The current location as state.
+namespace scui.web
+
+/// Clicks on ordinary links to the same app are handled here instead of
+/// loading a page.
+@derive(std.Default)
+pub struct Router {
+    /// Path and query, starting with `/`.
+    pub path: scui.Signal<str>
+    pub hash: bool
+    pub base: str
+}
+
+/// With `hash`, the path is kept after a `#`, which works on any static host
+/// and for files. Without, real paths below `base` are used, such as `""` or
+/// `"/app"`, and the server has to answer all of them with the same page.
+///
+/// `moved` is sent when the user goes back or forward, and `clicked` for
+/// every click on the page: pass them on to `Router.moved` and
+/// `Router.clicked`.
+pub fn router<M, P>(mut cx: scui.Cx<M, P>, base: str, hash: bool, move moved: M, move clicked: M) -> Router needs { scui.Sys } {
+    let r = Router { path: cx.signal("/"), hash, base: base.clone() }
+    r.read_location(mut cx)
+    scui.js.listen(mut cx, scui.js.global(), "popstate", move moved)
+    scui.js.listen(mut cx, scui.js.global(), "click", move clicked)
+    r
+}
+
+/// In the `moved` message.
+pub fn Router.moved<M, P>(mut r: Router, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    r.read_location(mut cx)
+}
+
+/// In the `clicked` message: follow a link within the app.
+pub fn Router.clicked<M, P>(mut r: Router, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    let .Object(event) = scui.js.argument(cx, 0) else { return }
+    let found = r.internal_link(mut cx, event)
+    let .Some(to) = found else { return }
+    try {
+        let _ = scui.js.call_leaf(mut cx, event, "preventDefault", [])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+    r.navigate(mut cx, to)
+}
+
+/// A parameter from the query string. Read in a view, it is followed like
+/// any signal.
+pub fn Router.query<M, P>(r: Router, mut cx: scui.Cx<M, P>, name: str) -> Option<str> {
+    r.path.track(mut cx)
+    query_of(r.path.value, name)
+}
+
+pub fn Router.navigate<M, P>(mut r: Router, mut cx: scui.Cx<M, P>, to: str) needs { scui.Sys } {
+    r.go(mut cx, to, "pushState")
+    try {
+        let _ = scui.js.call_leaf(mut cx, scui.js.global(), "scrollTo", [scui.js.Value.Number(0.0), scui.js.Value.Number(0.0)])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+/// Like `navigate`, without a new history entry.
+pub fn Router.replace<M, P>(mut r: Router, mut cx: scui.Cx<M, P>, to: str) needs { scui.Sys } {
+    r.go(mut cx, to, "replaceState")
+}
+
+pub fn Router.back<M, P>(r: Router, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    try {
+        let history = object_of(mut cx, scui.js.global(), "history")?
+        let _ = scui.js.call_leaf(mut cx, history, "back", [])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}
+
+/// What to put in an `href` to link to `path`.
+pub fn Router.href(r: Router, path: str) -> str {
+    if r.hash { "#${path}" } else { "${r.base}${path}" }
+}
+
+fn Router.go<M, P>(mut r: Router, mut cx: scui.Cx<M, P>, to: str, method: str) needs { scui.Sys } {
+    let href = r.href(to)
+    try {
+        let history = object_of(mut cx, scui.js.global(), "history")?
+        let _ = scui.js.call_leaf(mut cx, history, method, [scui.js.Value.Null, scui.js.Value.Text(""), scui.js.Value.Text(move href)])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+    r.path.set(mut cx, to.clone())
+}
+
+fn rooted(path: str) -> str {
+    if std.text.starts_with(path, "/") { path.clone() } else { "/${path}" }
+}
+
+fn Router.read_location<M, P>(mut r: Router, mut cx: scui.Cx<M, P>) needs { scui.Sys } {
+    let found = try {
+        scui.js.get_leaf(mut cx, scui.js.global(), "location")?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Object(location) = found else { return }
+    let path = ""
+    if r.hash {
+        let hash = text_of(mut cx, location, "hash")
+        let from = std.text.skip_bytes(hash, 0) { b => b == 35 }
+        path = text_from(hash, from, hash.len())
+    } else {
+        let full = text_of(mut cx, location, "pathname")
+        full.push(text_of(mut cx, location, "search"))
+        path = std.text.strip_prefix(full, r.base) ?? full.clone()
+    }
+    r.path.set(mut cx, rooted(path))
+}
+
+fn attribute<M, P>(mut cx: scui.Cx<M, P>, element: scui.js.Object, name: str) -> Option<str> needs { scui.Sys } {
+    let value = try {
+        scui.js.call_leaf(mut cx, element, "getAttribute", [scui.js.Value.Text(name.clone())])?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    match value {
+        .Text(t) => Option.Some(t.clone())
+        _ => Option.None
+    }
+}
+
+/// The target of a click, if it is a plain click on a link within the app.
+fn Router.internal_link<M, P>(r: Router, mut cx: scui.Cx<M, P>, event: scui.js.Object) -> Option<str> needs { scui.Sys } {
+    for flag in ["defaultPrevented", "ctrlKey", "metaKey", "shiftKey", "altKey"] {
+        if bool_of(mut cx, event, flag) { return .None }
+    }
+    let button = try {
+        scui.js.get_leaf(mut cx, event, "button")?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Number(pressed) = button else { return .None }
+    if pressed != 0.0 { return .None }
+    let link = try {
+        let target = object_of(mut cx, event, "target")?
+        scui.js.call_leaf(mut cx, target, "closest", [scui.js.Value.Text("a[href]")])?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Object(a) = link else { return .None }
+    if attribute(mut cx, a, "target") is .Some(t) {
+        if t != "_self" { return .None }
+    }
+    if attribute(mut cx, a, "download") is .Some(_) { return .None }
+    let found = attribute(mut cx, a, "href")
+    let .Some(href) = found else { return .None }
+    if r.hash {
+        if !std.text.starts_with(href, "#/") { return .None }
+        return .Some(text_from(href, 1, href.len()))
+    }
+    // Resolved by the browser, so relative links work too.
+    let here = try {
+        scui.js.get_leaf(mut cx, scui.js.global(), "location")?
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Null
+    }
+    let .Object(location) = here else { return .None }
+    if text_of(mut cx, a, "origin") != text_of(mut cx, location, "origin") { return .None }
+    let pathname = text_of(mut cx, a, "pathname")
+    // A link to another place on this page.
+    if text_of(mut cx, a, "hash").len() > 0 && text_of(mut cx, location, "pathname") == pathname { return .None }
+    pathname.push(text_of(mut cx, a, "search"))
+    let below = try {
+        std.text.strip_prefix(pathname, r.base)?
+    } catch {
+        NotFound => return .None
+    }
+    if below.len() == 0 || std.text.starts_with(below, "/") || std.text.starts_with(below, "?") { return .Some(rooted(below)) }
+    .None
+}
+
+// ---- paths --------------------------------------------------------------------------------
+
+fn text_from(text: [u8], from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(text[from..to])
+}
+
+/// Where `sep` is in `text[from..to]`, or `to`.
+fn index_of(text: [u8], from: u64, to: u64, sep: u8) -> u64 {
+    let i = from
+    while i < to && text[i] != sep {
+        i += 1
+    }
+    i
+}
+
+fn hex(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+fn decode_range(text: [u8], from: u64, to: u64, query: bool) -> str {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let b = text[i]
+        if b == 37 && i + 2 < to {
+            if hex(text[i + 1]) is .Some(hi) {
+                if hex(text[i + 2]) is .Some(lo) {
+                    out.push(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(if query && b == 43 { 32 } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Undo percent-encoding. In a query, `+` is a space.
+pub fn decode(text: str, query: bool) -> str {
+    decode_range(text, 0, text.len(), query)
+}
+
+/// A parameter from the query string of `path`.
+pub fn query_of(path: str, name: str) -> Option<str> {
+    let end = path.len()
+    let at = index_of(path, 0, end, 63) + 1
+    while at < end {
+        let stop = index_of(path, at, end, 38)
+        let equals = index_of(path, at, stop, 61)
+        if decode_range(path, at, equals, true) == name {
+            let from = if equals < stop { equals + 1 } else { stop }
+            return .Some(decode_range(path, from, stop, true))
+        }
+        at = stop + 1
+    }
+    .None
+}
+
+/// The parts of a path matched by `matches`.
+@derive(Eq, std.Default)
+pub struct Params {
+    pub names: Vec<str>
+    pub values: Vec<str>
+}
+
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return .Some(p.values[i].clone()) }
+    }
+    .None
+}
+
+fn Params.add(mut p: Params, name: str, value: str) {
+    p.names.push(name.clone())
+    p.values.push(value.clone())
+}
+
+/// Match a path against a pattern such as `/users/:id` or `/files/*rest`.
+pub fn matches(pattern: str, path: str) -> Option<Params> {
+    // Up to the query or fragment, without the slashes around it.
+    let end = index_of(path, 0, path.len(), 63)
+    end = index_of(path, 0, end, 35)
+    let rest: u64 = 0
+    while rest < end && std.text.byte(path, rest) == 47 {
+        rest += 1
+    }
+    while end > rest && std.text.byte(path, end - 1) == 47 {
+        end -= 1
+    }
+    let stop = pattern.len()
+    let at: u64 = 0
+    while at < stop && std.text.byte(pattern, at) == 47 {
+        at += 1
+    }
+    while stop > at && std.text.byte(pattern, stop - 1) == 47 {
+        stop -= 1
+    }
+    let params = Params { names: [], values: [] }
+    loop {
+        let part_end = index_of(pattern, at, stop, 47)
+        if at < part_end && std.text.byte(pattern, at) == 42 {
+            params.add(text_from(pattern, at + 1, part_end), decode_range(path, rest, end, false))
+            return .Some(params)
+        }
+        let segment_end = index_of(path, rest, end, 47)
+        if at < part_end && std.text.byte(pattern, at) == 58 {
+            if segment_end == rest { return .None }
+            params.add(text_from(pattern, at + 1, part_end), decode_range(path, rest, segment_end, false))
+        } else if text_from(pattern, at, part_end) != decode_range(path, rest, segment_end, false) {
+            return .None
+        }
+        rest = if segment_end < end { segment_end + 1 } else { end }
+        if part_end >= stop { break }
+        at = part_end + 1
+    }
+    if rest == end { .Some(params) } else { .None }
+}

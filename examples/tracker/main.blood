@@ -1,0 +1,1094 @@
+// An issue tracker over 20,000 issues: search, filters, sorting, paging, a
+// board, a details panel with editing, and simulated updates from a server.
+//
+// It is the realistic benchmark: `bench/apps/tracker-react.jsx` and
+// `tracker-solid.jsx` are the same app, and `npm run bench:tracker` times the
+// same interactions in all of them.
+namespace tracker
+
+const TICK_SEED: u32 = 7
+const DOTS: [str; 5] = ["dot s0", "dot s1", "dot s2", "dot s3", "dot s4"]
+const STATUS_CLASSES: [str; 5] = ["status s0", "status s1", "status s2", "status s3", "status s4"]
+const PRIORITY_CLASSES: [str; 4] = ["prio p0", "prio p1", "prio p2", "prio p3"]
+const AVATARS: [str; 8] = ["avatar a0", "avatar a1", "avatar a2", "avatar a3", "avatar a4", "avatar a5", "avatar a6", "avatar a7"]
+const LABEL_CLASSES: [str; 10] =
+    ["label l0", "label l1", "label l2", "label l3", "label l4", "label l5", "label l6", "label l7", "label l8", "label l9"]
+
+const T_APP: u32 = 0
+const T_FACET: u32 = 1
+const T_LIST: u32 = 2
+const T_SORT: u32 = 3
+const T_ROW: u32 = 4
+const T_CHIP: u32 = 5
+const T_BOARD: u32 = 6
+const T_COLUMN: u32 = 7
+const T_CARD: u32 = 8
+const T_DETAILS: u32 = 9
+const T_COMMENT: u32 = 10
+
+pub struct Model {
+    pub count: u64
+    pub issues: scui.Signal<Vec<Issue>>
+    pub now: scui.Signal<u32>
+    pub random: u32
+    pub query: scui.Signal<str>
+    /// One bit per status; none set means all.
+    pub statuses: scui.Signal<u8>
+    pub priority: scui.Signal<i32>
+    pub assignee: scui.Signal<i32>
+    pub sort: scui.Signal<Sort>
+    pub page: scui.Signal<u64>
+    /// The id of the issue in the details panel, or 0.
+    pub selected: scui.Signal<u32>
+    pub is_selected: scui.Selector
+    pub board: scui.Signal<bool>
+    pub live: scui.Signal<bool>
+    /// All issues in display order.
+    pub sorted: scui.Memo<Vec<u32>>
+    /// What passes the filters, in display order.
+    pub matched: scui.Memo<Matched>
+    pub pages: scui.Memo<u64>
+    /// The page shown: `page`, unless the list has become too short for it.
+    pub current_page: scui.Memo<u64>
+    pub open: scui.Memo<bool>
+    /// What the details panel shows, as a stamp: it changes when the
+    /// selection does, or the selected issue.
+    pub current: scui.Memo<u64>
+    pub columns: scui.Memo<Vec<BoardColumn>>
+    pub comments: scui.Memo<Vec<Comment>>
+}
+
+@derive(Copy)
+pub enum Msg {
+    Search
+    ToggleStatus(u8)
+    SetPriority
+    SetAssignee
+    Reset
+    SortBy(u8)
+    Turn(bool)
+    Select(u32)
+    Close
+    ShowBoard(bool)
+    ToggleLive
+    Tick
+    CloseMatching
+    Reload
+    EditTitle
+    EditStatus
+    EditPriority
+    EditAssignee
+    EditPoints
+    ToggleLabel(u8)
+}
+
+/// What a row of the list and a card of the board show of their issue.
+@derive(Copy)
+pub enum Field {
+    Title
+    StatusClass
+    Status
+    PriorityClass
+    Priority
+    Avatar
+    Initials
+    Person
+    Points
+    When
+    Chips
+}
+
+@derive(Copy)
+pub enum Part {
+    // Memos.
+    Sorted
+    Matched
+    Pages
+    CurrentPage
+    Open
+    Current
+    Columns
+    Comments
+    // The effect that ticks while "Live" is on.
+    Live
+    // The page.
+    AppClass
+    Query
+    Count
+    ListPressed
+    BoardPressed
+    LivePressed
+    FacetPressed(u8)
+    FacetCount(u8)
+    Priority
+    Assignee
+    Main
+    Details
+    // The list.
+    SortState(u8)
+    Rows
+    Row(Field)
+    Selected(u32)
+    PrevDisabled
+    NextDisabled
+    PageText
+    // The board.
+    ColumnCount(u8)
+    Cards(u8)
+    Card(u8, Field)
+    // The details panel.
+    DetailId
+    DetailTitle
+    DetailStatus
+    DetailPriority
+    DetailAssignee
+    DetailPoints
+    DetailLabel(u8)
+    Description
+    CommentCount
+    Activity
+    CommentAvatar
+    CommentInitials
+    CommentPerson
+    CommentWhen
+    CommentText
+}
+
+/// A number written in digits, or -1.
+fn digits(text: [u8]) -> i64 {
+    if text.len() == 0 || text.len() > 15 { return -1 }
+    let n: i64 = 0
+    for b in text {
+        if b < 48 || b > 57 { return -1 }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    n
+}
+
+/// What a `<select>` of small numbers chose.
+fn number(text: str) -> u8 {
+    let n = digits(text)
+    if n < 0 || n > 255 { 0 } else { n.to_u8() }
+}
+
+/// How many issues to work with: `?n=50000` in the address, or 20,000.
+pub fn count_in(search: str) -> u64 {
+    let start: u64 = 0
+    while start < search.len() && search[start..start + 1] == "?" {
+        start += 1
+    }
+    let rest = search[start..search.len()].clone()
+    for pair in std.text.split(rest, "&") {
+        if !pair.starts_with("n=") { continue }
+        let n = digits(pair[2..pair.len()])
+        if n < 0 { continue }
+        if n > 0 { return n.to_u64() }
+        break
+    }
+    20_000
+}
+
+fn issue_count(mut cx: scui.Cx<Msg, Part>) -> u64 needs { scui.Sys } {
+    let search = try {
+        let location = scui.js.get_leaf(mut cx, scui.js.global(), "location")?.object()?
+        scui.js.get_leaf(mut cx, location, "search")?.text()?
+    } catch {
+        scui.js.Error { .. } => ""
+    }
+    count_in(search)
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    let count = issue_count(mut cx)
+    create(mut cx, count)
+}
+
+/// The app's state over `count` issues.
+pub fn create(mut cx: scui.Cx<Msg, Part>, count: u64) -> Model {
+    Model {
+        count
+        issues: cx.signal(generate(count))
+        now: cx.signal(NOW)
+        random: TICK_SEED
+        query: cx.signal("")
+        statuses: cx.signal(0)
+        priority: cx.signal(ANY)
+        assignee: cx.signal(ANY)
+        sort: cx.signal(DEFAULT_SORT)
+        page: cx.signal(0)
+        selected: cx.signal(0)
+        is_selected: cx.selector()
+        board: cx.signal(false)
+        live: cx.signal(false)
+        sorted: cx.memo(.Sorted, [])
+        matched: cx.memo(.Matched, Matched { order: [], facets: [0, 0, 0, 0, 0], points: 0 })
+        pages: cx.memo(.Pages, 1)
+        current_page: cx.memo(.CurrentPage, 0)
+        open: cx.memo(.Open, false)
+        current: cx.memo(.Current, 0)
+        columns: cx.memo(.Columns, [])
+        comments: cx.memo(.Comments, [])
+    }
+}
+
+/// The id of the issue in the details panel, or 0: issue `id` is at index `id - 1`.
+fn editing(m: Model) -> u64 {
+    let id = m.selected.value.to_u64()
+    if id > m.issues.value.len() { 0 } else { id }
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Search => {
+            let query = cx.event.value.clone()
+            m.query.set(mut cx, move query)
+            m.page.set(mut cx, 0)
+        }
+        .ToggleStatus(status) => {
+            let bit: u8 = 1
+            let statuses = m.statuses.value ^ (bit << status)
+            m.statuses.set(mut cx, statuses)
+            m.page.set(mut cx, 0)
+        }
+        .SetPriority => {
+            let n = digits(cx.event.value)
+            m.priority.set(mut cx, if n < 0 || n > 255 { ANY } else { n.to_i32() })
+            m.page.set(mut cx, 0)
+        }
+        .SetAssignee => {
+            let n = digits(cx.event.value)
+            m.assignee.set(mut cx, if n < 0 || n > 255 { ANY } else { n.to_i32() })
+            m.page.set(mut cx, 0)
+        }
+        .Reset => {
+            m.query.set(mut cx, "")
+            m.statuses.set(mut cx, 0)
+            m.priority.set(mut cx, ANY)
+            m.assignee.set(mut cx, ANY)
+            m.sort.set(mut cx, DEFAULT_SORT)
+            m.page.set(mut cx, 0)
+        }
+        .SortBy(column) => {
+            let sort = m.sort.value
+            m.sort.set(mut cx, Sort { column, desc: sort.column == column && !sort.desc })
+            m.page.set(mut cx, 0)
+        }
+        .Turn(forward) => {
+            let id = m.current_page.id
+            scui.fresh(mut m, mut cx, id)
+            let page = m.current_page.value
+            m.page.set(mut cx, if forward { page + 1 } else if page > 0 { page - 1 } else { 0 })
+        }
+        .Select(id) => {
+            m.selected.set(mut cx, id)
+            m.is_selected.select(mut cx, id.to_u64())
+        }
+        .Close => {
+            m.selected.set(mut cx, 0)
+            m.is_selected.clear(mut cx)
+        }
+        .ShowBoard(on) => m.board.set(mut cx, on)
+        .ToggleLive => {
+            let live = !m.live.value
+            m.live.set(mut cx, live)
+        }
+        .Tick => {
+            let now = m.now.value + 1
+            m.now.set(mut cx, now)
+            tick(mut m.issues.value, mut m.random, now)
+            m.issues.touch(mut cx)
+        }
+        .CloseMatching => {
+            let now = m.now.value + 1
+            m.now.set(mut cx, now)
+            let id = m.matched.id
+            scui.fresh(mut m, mut cx, id)
+            let order = m.matched.value.order.clone()
+            for index in order {
+                if m.issues.value[index].status != DONE {
+                    m.issues.value[index].status = DONE
+                    m.issues.value[index].updated = now
+                }
+            }
+            m.issues.touch(mut cx)
+        }
+        // As if everything had been fetched again.
+        .Reload => {
+            m.issues.value = generate(m.count)
+            m.issues.touch(mut cx)
+            m.now.set(mut cx, NOW)
+            m.random = TICK_SEED
+        }
+        .EditTitle => {
+            let id = editing(m)
+            if id > 0 {
+                m.issues.value[id - 1].set_title(cx.event.value)
+                m.issues.touch(mut cx)
+            }
+        }
+        .EditStatus => {
+            let id = editing(m)
+            if id > 0 {
+                m.issues.value[id - 1].status = number(cx.event.value)
+                m.issues.touch(mut cx)
+            }
+        }
+        .EditPriority => {
+            let id = editing(m)
+            if id > 0 {
+                m.issues.value[id - 1].priority = number(cx.event.value)
+                m.issues.touch(mut cx)
+            }
+        }
+        .EditAssignee => {
+            let id = editing(m)
+            if id > 0 {
+                m.issues.value[id - 1].assignee = number(cx.event.value)
+                m.issues.touch(mut cx)
+            }
+        }
+        .EditPoints => {
+            let id = editing(m)
+            if id > 0 {
+                m.issues.value[id - 1].points = number(cx.event.value)
+                m.issues.touch(mut cx)
+            }
+        }
+        .ToggleLabel(k) => {
+            let id = editing(m)
+            if id > 0 {
+                let bit: u16 = 1
+                m.issues.value[id - 1].labels = m.issues.value[id - 1].labels ^ (bit << k.to_u16())
+                m.issues.touch(mut cx)
+            }
+        }
+    }
+}
+
+// ---- views --------------------------------------------------------------------------------
+
+fn option(mut cx: scui.Cx<Msg, Part>, value: str, label: str) {
+    cx.open("option")
+    cx.attr("value", value)
+    cx.text(label)
+    cx.close()
+}
+
+fn options(mut cx: scui.Cx<Msg, Part>, names: [str]) {
+    for i in 0..names.len() {
+        option(mut cx, "${i}", names[i])
+    }
+}
+
+fn action(mut cx: scui.Cx<Msg, Part>, id: str, label: str, msg: Msg) {
+    cx.open("button")
+    cx.attr("id", id)
+    cx.on("click", msg)
+    cx.text(label)
+    cx.close()
+}
+
+fn pressed(mut cx: scui.Cx<Msg, Part>, id: str, label: str, part: Part, msg: Msg) {
+    cx.open("button")
+    cx.attr("id", id)
+    cx.bind_attr("aria-pressed", part)
+    cx.on("click", msg)
+    cx.text(label)
+    cx.close()
+}
+
+fn chips(mut m: Model, mut cx: scui.Cx<Msg, Part>, labels: u16) {
+    for k in labels_of(labels) {
+        cx.view(T_CHIP)
+        cx.open("span")
+        cx.set_attr("class", LABEL_CLASSES[k])
+        cx.say(LABELS[k])
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+}
+
+fn facet(mut m: Model, mut cx: scui.Cx<Msg, Part>, status: u8) {
+    cx.view(T_FACET)
+    cx.open("li")
+    cx.open("button")
+    cx.attr("class", "facet")
+    cx.bind_attr("aria-pressed", .FacetPressed(status))
+    cx.on("click", .ToggleStatus(status))
+    cx.open("span")
+    cx.set_attr("class", DOTS[status])
+    cx.close()
+    cx.open("span")
+    cx.attr("class", "name")
+    cx.say(STATUSES[status])
+    cx.close()
+    cx.open("span")
+    cx.attr("class", "n")
+    cx.bind_text(.FacetCount(status))
+    cx.close()
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn sort_header(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8) {
+    cx.view(T_SORT)
+    cx.open("th")
+    cx.bind_attr("aria-sort", .SortState(column))
+    cx.open("button")
+    cx.attr("class", "sort")
+    cx.set_attr("data-sort", COLUMN_IDS[column])
+    cx.on("click", .SortBy(column))
+    cx.say(COLUMN_LABELS[column])
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// The issue of the list's row `row`.
+fn listed(m: Model, row: u64) -> u64 {
+    m.matched.value.order[m.current_page.value * PAGE + row].to_u64()
+}
+
+fn row(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u64) {
+    let id = m.issues.value[listed(m, index)].id
+    cx.view(T_ROW)
+    cx.open("tr")
+    cx.bind_class("selected", .Selected(id))
+    cx.on("click", .Select(id))
+    cx.open("td")
+    cx.attr("class", "id")
+    cx.say("TRK-${id}")
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "title")
+    cx.open("span")
+    cx.attr("class", "t")
+    cx.bind_text(.Row(.Title))
+    cx.close()
+    scui.slot(mut m, mut cx, .Row(.Chips))
+    cx.close()
+    cx.open("td")
+    cx.open("span")
+    cx.bind_attr("class", .Row(.StatusClass))
+    cx.bind_text(.Row(.Status))
+    cx.close()
+    cx.close()
+    cx.open("td")
+    cx.open("span")
+    cx.bind_attr("class", .Row(.PriorityClass))
+    cx.bind_text(.Row(.Priority))
+    cx.close()
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "who")
+    cx.open("span")
+    cx.bind_attr("class", .Row(.Avatar))
+    cx.bind_text(.Row(.Initials))
+    cx.close()
+    cx.bind_text(.Row(.Person))
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "num")
+    cx.bind_text(.Row(.Points))
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "when")
+    cx.bind_text(.Row(.When))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn list(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.fragment(T_LIST)
+    cx.open("table")
+    cx.attr("id", "issues")
+    cx.open("thead")
+    cx.open("tr")
+    let _ = cx.hole()
+    for column in 0..7 {
+        sort_header(mut m, mut cx, column.to_u8())
+    }
+    cx.close()
+    cx.close()
+    cx.open("tbody")
+    scui.slot(mut m, mut cx, .Rows)
+    cx.close()
+    cx.close()
+    cx.open("nav")
+    cx.attr("class", "pager")
+    cx.open("button")
+    cx.attr("id", "prev")
+    cx.bind_attr("disabled", .PrevDisabled)
+    cx.on("click", .Turn(false))
+    cx.text("Previous")
+    cx.close()
+    cx.open("span")
+    cx.attr("id", "page")
+    cx.bind_text(.PageText)
+    cx.close()
+    cx.open("button")
+    cx.attr("id", "next")
+    cx.bind_attr("disabled", .NextDisabled)
+    cx.on("click", .Turn(true))
+    cx.text("Next")
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn card(mut m: Model, mut cx: scui.Cx<Msg, Part>, status: u8, index: u64) {
+    let id = m.issues.value[m.columns.value[status].cards[index]].id
+    cx.view(T_CARD)
+    cx.open("li")
+    cx.attr("class", "card")
+    cx.bind_class("selected", .Selected(id))
+    cx.on("click", .Select(id))
+    cx.open("h3")
+    cx.bind_text(.Card(status, .Title))
+    cx.close()
+    cx.open("p")
+    cx.attr("class", "meta")
+    cx.open("span")
+    cx.attr("class", "id")
+    cx.say("TRK-${id}")
+    cx.close()
+    cx.open("span")
+    cx.bind_attr("class", .Card(status, .PriorityClass))
+    cx.bind_text(.Card(status, .Priority))
+    cx.close()
+    cx.open("span")
+    cx.bind_attr("class", .Card(status, .Avatar))
+    cx.bind_text(.Card(status, .Initials))
+    cx.close()
+    cx.close()
+    cx.open("p")
+    cx.attr("class", "labels")
+    scui.slot(mut m, mut cx, .Card(status, .Chips))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn board_column(mut m: Model, mut cx: scui.Cx<Msg, Part>, status: u8) {
+    cx.view(T_COLUMN)
+    cx.open("section")
+    cx.attr("class", "col")
+    cx.open("h2")
+    cx.open("span")
+    cx.set_attr("class", DOTS[status])
+    cx.close()
+    cx.open("span")
+    cx.attr("class", "name")
+    cx.say(STATUSES[status])
+    cx.close()
+    cx.open("small")
+    cx.bind_text(.ColumnCount(status))
+    cx.close()
+    cx.close()
+    cx.open("ol")
+    scui.slot(mut m, mut cx, .Cards(status))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn board_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_BOARD)
+    cx.open("div")
+    cx.attr("id", "board")
+    let _ = cx.hole()
+    for status in 0..5 {
+        board_column(mut m, mut cx, status.to_u8())
+    }
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn comment(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_COMMENT)
+    cx.open("li")
+    cx.open("span")
+    cx.bind_attr("class", .CommentAvatar)
+    cx.bind_text(.CommentInitials)
+    cx.close()
+    cx.open("b")
+    cx.bind_text(.CommentPerson)
+    cx.close()
+    cx.open("time")
+    cx.bind_text(.CommentWhen)
+    cx.close()
+    cx.open("p")
+    cx.bind_text(.CommentText)
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn picker(mut m: Model, mut cx: scui.Cx<Msg, Part>, label: str, id: str, names: [str], part: Part, msg: Msg) {
+    cx.open("label")
+    cx.open("span")
+    cx.text(label)
+    cx.close()
+    cx.open("select")
+    cx.attr("id", id)
+    cx.bound()
+    options(mut cx, names)
+    // After the options: a `<select>` needs them first.
+    scui.control(mut m, mut cx, "value", part, "change", msg)
+    cx.close()
+    cx.close()
+}
+
+/// The panel for the selected issue. It stays while the selection moves from
+/// one issue to another, so the issue changes under it.
+fn details(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_DETAILS)
+    cx.open("aside")
+    cx.attr("id", "details")
+    cx.open("header")
+    cx.open("span")
+    cx.attr("class", "id")
+    cx.bind_text(.DetailId)
+    cx.close()
+    cx.open("button")
+    cx.attr("id", "close")
+    cx.attr("aria-label", "Close")
+    cx.on("click", .Close)
+    cx.text("×")
+    cx.close()
+    cx.close()
+    cx.open("input")
+    cx.attr("id", "title")
+    scui.control(mut m, mut cx, "value", .DetailTitle, "input", .EditTitle)
+    cx.close()
+    cx.open("div")
+    cx.attr("class", "fields")
+    picker(mut m, mut cx, "Status", "d-status", STATUSES, .DetailStatus, .EditStatus)
+    picker(mut m, mut cx, "Priority", "d-priority", PRIORITIES, .DetailPriority, .EditPriority)
+    picker(mut m, mut cx, "Assignee", "d-assignee", PEOPLE, .DetailAssignee, .EditAssignee)
+    cx.open("label")
+    cx.open("span")
+    cx.text("Points")
+    cx.close()
+    cx.open("select")
+    cx.attr("id", "d-points")
+    cx.bound()
+    for points in POINTS {
+        option(mut cx, "${points}", "${points}")
+    }
+    scui.control(mut m, mut cx, "value", .DetailPoints, "change", .EditPoints)
+    cx.close()
+    cx.close()
+    cx.close()
+    cx.open("fieldset")
+    cx.attr("id", "d-labels")
+    cx.open("legend")
+    cx.text("Labels")
+    cx.close()
+    for k in 0..10 {
+        cx.open("label")
+        cx.open("input")
+        cx.attr("type", "checkbox")
+        scui.control(mut m, mut cx, "checked", .DetailLabel(k.to_u8()), "input", .ToggleLabel(k.to_u8()))
+        cx.close()
+        cx.open("span")
+        cx.attr("class", LABEL_CLASSES[k])
+        cx.text(LABELS[k])
+        cx.close()
+        cx.close()
+    }
+    cx.close()
+    cx.open("p")
+    cx.attr("class", "description")
+    cx.bind_text(.Description)
+    cx.close()
+    cx.open("h3")
+    cx.open("span")
+    cx.text("Activity")
+    cx.close()
+    cx.open("small")
+    cx.bind_text(.CommentCount)
+    cx.close()
+    cx.close()
+    cx.open("ol")
+    cx.attr("class", "activity")
+    scui.slot(mut m, mut cx, .Activity)
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+// ---- what the views show ----------------------------------------------------------------
+
+/// The index of the issue in the details panel.
+fn shown(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> u64 {
+    let id = m.current.id
+    scui.watch(mut m, mut cx, id)
+    let id = editing(m)
+    if id == 0 { 0 } else { id - 1 }
+}
+
+fn field(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u64, what: Field) {
+    match what {
+        .Title => cx.put(m.issues.value[index].title)
+        .StatusClass => cx.put(STATUS_CLASSES[m.issues.value[index].status])
+        .Status => cx.put(STATUSES[m.issues.value[index].status])
+        .PriorityClass => cx.put(PRIORITY_CLASSES[m.issues.value[index].priority])
+        .Priority => cx.put(PRIORITIES[m.issues.value[index].priority])
+        .Avatar => cx.put(AVATARS[m.issues.value[index].assignee % 8])
+        .Initials => cx.put(INITIALS[m.issues.value[index].assignee])
+        .Person => cx.put(PEOPLE[m.issues.value[index].assignee])
+        .Points => cx.put_u64(m.issues.value[index].points.to_u64())
+        .When => {
+            let now = m.now.read(mut cx)
+            cx.put(ago(now, m.issues.value[index].updated))
+        }
+        .Chips => {
+            // The chips stay until the labels are different ones.
+            let labels = m.issues.value[index].labels
+            if cx.same(labels.to_i64()) { return }
+            chips(mut m, mut cx, labels)
+        }
+    }
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        scui.effect(mut m, mut cx, .Live)
+
+        cx.view(T_APP)
+        cx.open("div")
+        cx.bind_attr("class", .AppClass)
+        cx.open("header")
+        cx.attr("class", "top")
+        cx.open("h1")
+        cx.text("Tracker ")
+        cx.open("small")
+        cx.text("super-crunch-ui")
+        cx.close()
+        cx.close()
+        cx.open("input")
+        cx.attr("id", "search")
+        cx.attr("type", "search")
+        cx.attr("placeholder", "Search issues")
+        scui.control(mut m, mut cx, "value", .Query, "input", .Search)
+        cx.close()
+        cx.open("span")
+        cx.attr("id", "count")
+        cx.bind_text(.Count)
+        cx.close()
+        cx.open("span")
+        cx.attr("class", "views")
+        pressed(mut cx, "view-list", "List", .ListPressed, .ShowBoard(false))
+        pressed(mut cx, "view-board", "Board", .BoardPressed, .ShowBoard(true))
+        cx.close()
+        pressed(mut cx, "live", "Live", .LivePressed, .ToggleLive)
+        action(mut cx, "tick", "Tick", .Tick)
+        action(mut cx, "bulk", "Close matching", .CloseMatching)
+        action(mut cx, "reload", "Reload data", .Reload)
+        cx.close()
+        cx.open("aside")
+        cx.attr("class", "filters")
+        cx.open("h2")
+        cx.text("Status")
+        cx.close()
+        cx.open("ul")
+        cx.attr("id", "statuses")
+        let _ = cx.hole()
+        for status in 0..5 {
+            facet(mut m, mut cx, status.to_u8())
+        }
+        cx.close()
+        cx.open("h2")
+        cx.text("Priority")
+        cx.close()
+        cx.open("select")
+        cx.attr("id", "priority")
+        cx.bound()
+        option(mut cx, "-1", "Any priority")
+        options(mut cx, PRIORITIES)
+        scui.control(mut m, mut cx, "value", .Priority, "change", .SetPriority)
+        cx.close()
+        cx.open("h2")
+        cx.text("Assignee")
+        cx.close()
+        cx.open("select")
+        cx.attr("id", "assignee")
+        cx.bound()
+        option(mut cx, "-1", "Anyone")
+        options(mut cx, PEOPLE)
+        scui.control(mut m, mut cx, "value", .Assignee, "change", .SetAssignee)
+        cx.close()
+        action(mut cx, "reset", "Reset filters", .Reset)
+        cx.close()
+        cx.open("main")
+        scui.slot(mut m, mut cx, .Main)
+        cx.close()
+        scui.slot(mut m, mut cx, .Details)
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Sorted => {
+                m.issues.track(mut cx)
+                let sort = m.sort.read(mut cx)
+                let order = sort_issues(m.issues.value, sort)
+                m.sorted.put(mut cx, move order)
+            }
+            .Matched => {
+                let id = m.sorted.id
+                scui.watch(mut m, mut cx, id)
+                m.issues.track(mut cx)
+                m.query.track(mut cx)
+                let terms = search_terms(m.query.value)
+                let statuses = m.statuses.read(mut cx)
+                let priority = m.priority.read(mut cx)
+                let assignee = m.assignee.read(mut cx)
+                let found = matching(m.issues.value, m.sorted.value, terms, statuses, priority, assignee)
+                m.matched.put(mut cx, move found)
+            }
+            .Pages => {
+                let id = m.matched.id
+                scui.watch(mut m, mut cx, id)
+                let pages = (m.matched.value.order.len() + PAGE - 1) / PAGE
+                m.pages.put(mut cx, if pages == 0 { 1 } else { pages })
+            }
+            .CurrentPage => {
+                let id = m.pages.id
+                scui.watch(mut m, mut cx, id)
+                let page = m.page.read(mut cx)
+                let last = m.pages.value - 1
+                m.current_page.put(mut cx, if page < last { page } else { last })
+            }
+            .Open => {
+                let id = m.selected.read(mut cx)
+                m.open.put(mut cx, id != 0)
+            }
+            .Current => {
+                m.selected.track(mut cx)
+                m.issues.track(mut cx)
+                let id = editing(m)
+                let value = if id == 0 { 0 } else { scui.mix(stamp(m.issues.value[id - 1]), id) }
+                m.current.put(mut cx, value)
+            }
+            .Columns => {
+                let id = m.matched.id
+                scui.watch(mut m, mut cx, id)
+                m.issues.track(mut cx)
+                let columns = board_columns(m.issues.value, m.matched.value.order)
+                m.columns.put(mut cx, move columns)
+            }
+            .Comments => {
+                let index = shown(mut m, mut cx)
+                let comments: Vec<Comment> = if editing(m) == 0 { [] } else { activity(m.issues.value[index]) }
+                m.comments.put(mut cx, move comments)
+            }
+            .Live => {
+                if m.live.read(mut cx) {
+                    // Belongs to this run of the effect, and stops with it.
+                    let _ = cx.set_interval(100.0, .Tick)
+                }
+            }
+            .AppClass => {
+                let id = m.open.id
+                scui.watch(mut m, mut cx, id)
+                cx.put(if m.open.value { "app open" } else { "app" })
+            }
+            .Query => {
+                m.query.track(mut cx)
+                cx.put(m.query.value)
+            }
+            .Count => {
+                let id = m.matched.id
+                scui.watch(mut m, mut cx, id)
+                m.issues.track(mut cx)
+                let shown = fmt(m.matched.value.order.len())
+                let total = fmt(m.issues.value.len())
+                let points = fmt(m.matched.value.points.to_u64())
+                cx.put("${shown} of ${total} issues, ${points} points")
+            }
+            .ListPressed => {
+                let board = m.board.read(mut cx)
+                cx.put_bool(!board)
+            }
+            .BoardPressed => {
+                let board = m.board.read(mut cx)
+                cx.put_bool(board)
+            }
+            .LivePressed => {
+                let live = m.live.read(mut cx)
+                cx.put_bool(live)
+            }
+            .FacetPressed(status) => {
+                let bit: u8 = 1
+                let statuses = m.statuses.read(mut cx)
+                cx.put_bool((statuses & (bit << status)) != 0)
+            }
+            .FacetCount(status) => {
+                let id = m.matched.id
+                scui.watch(mut m, mut cx, id)
+                cx.put(fmt(m.matched.value.facets[status].to_u64()))
+            }
+            .Priority => {
+                let priority = m.priority.read(mut cx)
+                cx.put_i64(priority.to_i64())
+            }
+            .Assignee => {
+                let assignee = m.assignee.read(mut cx)
+                cx.put_i64(assignee.to_i64())
+            }
+            .Main => {
+                let board = m.board.read(mut cx)
+                if cx.same_bool(board) { return }
+                if board {
+                    board_view(mut m, mut cx)
+                } else {
+                    list(mut m, mut cx)
+                }
+            }
+            .Details => {
+                let id = m.open.id
+                scui.watch(mut m, mut cx, id)
+                let open = m.open.value
+                if cx.same_bool(open) { return }
+                if open { details(mut m, mut cx) }
+            }
+            .SortState(column) => {
+                let sort = m.sort.read(mut cx)
+                cx.put(if sort.column != column { "none" } else if sort.desc { "descending" } else { "ascending" })
+            }
+            .Rows => {
+                let id = m.current_page.id
+                scui.watch(mut m, mut cx, id)
+                let id = m.matched.id
+                scui.watch(mut m, mut cx, id)
+                m.issues.track(mut cx)
+                let start = m.current_page.value * PAGE
+                let count = m.matched.value.order.len()
+                let end = if start + PAGE < count { start + PAGE } else { count }
+                for i in start..end {
+                    let index = m.matched.value.order[i]
+                    cx.key_stamped(m.issues.value[index].id.to_u64(), stamp(m.issues.value[index]))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => row(mut m, mut cx, index) }
+            }
+            .Row(what) => {
+                let index = listed(m, cx.row())
+                field(mut m, mut cx, index, what)
+            }
+            .Selected(id) => {
+                let chosen = m.is_selected.is(mut cx, id.to_u64())
+                cx.put_bool(chosen)
+            }
+            .PrevDisabled => {
+                let id = m.current_page.id
+                scui.watch(mut m, mut cx, id)
+                cx.put_bool(m.current_page.value == 0)
+            }
+            .NextDisabled => {
+                let id = m.current_page.id
+                scui.watch(mut m, mut cx, id)
+                let id = m.pages.id
+                scui.watch(mut m, mut cx, id)
+                cx.put_bool(m.current_page.value + 1 >= m.pages.value)
+            }
+            .PageText => {
+                let id = m.current_page.id
+                scui.watch(mut m, mut cx, id)
+                let id = m.pages.id
+                scui.watch(mut m, mut cx, id)
+                cx.put("Page ${m.current_page.value + 1} of ${m.pages.value}")
+            }
+            .ColumnCount(status) => {
+                let id = m.columns.id
+                scui.watch(mut m, mut cx, id)
+                cx.put(fmt(m.columns.value[status].count.to_u64()))
+            }
+            .Cards(status) => {
+                let id = m.columns.id
+                scui.watch(mut m, mut cx, id)
+                for i in 0..m.columns.value[status].cards.len() {
+                    let index = m.columns.value[status].cards[i]
+                    cx.key_stamped(m.issues.value[index].id.to_u64(), m.columns.value[status].stamps[i])
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => card(mut m, mut cx, status, index) }
+            }
+            .Card(status, what) => {
+                let row = cx.row()
+                let index = m.columns.value[status].cards[row].to_u64()
+                field(mut m, mut cx, index, what)
+            }
+            .DetailId => {
+                let index = shown(mut m, mut cx)
+                cx.put("TRK-${m.issues.value[index].id}")
+            }
+            .DetailTitle => {
+                let index = shown(mut m, mut cx)
+                cx.put(m.issues.value[index].title)
+            }
+            .DetailStatus => {
+                let index = shown(mut m, mut cx)
+                cx.put_u64(m.issues.value[index].status.to_u64())
+            }
+            .DetailPriority => {
+                let index = shown(mut m, mut cx)
+                cx.put_u64(m.issues.value[index].priority.to_u64())
+            }
+            .DetailAssignee => {
+                let index = shown(mut m, mut cx)
+                cx.put_u64(m.issues.value[index].assignee.to_u64())
+            }
+            .DetailPoints => {
+                let index = shown(mut m, mut cx)
+                cx.put_u64(m.issues.value[index].points.to_u64())
+            }
+            .DetailLabel(k) => {
+                let index = shown(mut m, mut cx)
+                let bit: u16 = 1
+                cx.put_bool((m.issues.value[index].labels & (bit << k.to_u16())) != 0)
+            }
+            .Description => {
+                let index = shown(mut m, mut cx)
+                cx.put(description(m.issues.value[index]))
+            }
+            .CommentCount => {
+                let id = m.comments.id
+                scui.watch(mut m, mut cx, id)
+                cx.put_u64(m.comments.value.len())
+            }
+            .Activity => {
+                let id = m.comments.id
+                scui.watch(mut m, mut cx, id)
+                for c in m.comments.value {
+                    cx.key_stamped(c.key.to_u64(), scui.mix(scui.mix(c.author, c.at.to_u64()), c.text))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => comment(mut m, mut cx) }
+            }
+            .CommentAvatar => {
+                let c = m.comments.value[cx.row()]
+                cx.put(AVATARS[c.author % 8])
+            }
+            .CommentInitials => {
+                let c = m.comments.value[cx.row()]
+                cx.put(INITIALS[c.author])
+            }
+            .CommentPerson => {
+                let c = m.comments.value[cx.row()]
+                cx.put(PEOPLE[c.author])
+            }
+            .CommentWhen => {
+                let c = m.comments.value[cx.row()]
+                let now = m.now.read(mut cx)
+                cx.put(ago(now, c.at))
+            }
+            .CommentText => {
+                let c = m.comments.value[cx.row()]
+                cx.put(c.words())
+            }
+        }
+    }
+}

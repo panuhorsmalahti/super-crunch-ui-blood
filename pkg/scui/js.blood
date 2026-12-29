@@ -1,0 +1,958 @@
+// Two-way access to everything in the JS world.
+//
+//     let navigator = scui.js.get(mut m, mut cx, scui.js.global(), "navigator")?.object()?
+//     let language = scui.js.get(mut m, mut cx, navigator, "language")?.text()?
+//     scui.js.run(mut m, mut cx, navigator, "vibrate", [.Number(200.0)])?
+//
+// Calls run immediately and return their result. While `cx.queueing` is set,
+// calls whose result nobody needs go into the current batch instead: cheaper,
+// and in order with the DOM changes around them.
+//
+// Only code that holds `scui.Sys` can call JS: `init`, `update` and what they
+// call. `view` and `render` cannot; they `cx.post` a message instead.
+//
+// JS may call back into wasm before a call returns: a callback given to
+// `Array.map`, or an event that a call fires. For that the app's state is
+// put where the nested call finds it, which is why `call`, `run`, `get` and
+// the like take the model. What cannot lead back into the app does not need
+// it: the `_leaf` calls, listeners, promises.
+namespace scui.js
+
+/// A JS object or function. It is a handle, and stays valid until the batch
+/// it arrived in ends. `keep` or `hold` it to use it later.
+@derive(Copy, Eq, std.Default)
+pub struct Object {
+    pub id: u32
+}
+
+/// `globalThis`: the window, or the scope of a worker.
+pub fn global() -> Object {
+    Object { id: 0 }
+}
+
+/// A message as a JS function: calling it sends the message to `update`.
+@derive(Copy, Eq)
+pub struct Callback {
+    pub id: u32
+    pub node: u32
+    pub version: u32
+}
+
+pub struct Field {
+    pub name: str
+    pub value: Value
+}
+
+/// Any JS value. Strings and numbers are copied; objects stay in JS.
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    BigInt(i64)
+    Text(str)
+    Object(Object)
+    // The rest only goes to JS.
+    Callback(Callback)
+    /// The element that `cx.mark` gave this key, or `null`.
+    Node(u32)
+    /// Becomes an array.
+    List(Vec<Value>)
+    /// A plain object. Fields that are `Undefined` are left out.
+    Record(Vec<Field>)
+    /// Becomes a `Uint8Array` with a copy of the bytes.
+    Bytes(Vec<u8>)
+    /// Becomes a `Float32Array`.
+    Floats(Vec<f32>)
+    /// An optional argument that is left out, which shortens the argument
+    /// list as some overloads require. `Undefined` does not.
+    Missing
+}
+
+pub fn field(name: str, move value: Value) -> Field {
+    Field { name: name.clone(), value }
+}
+
+/// An exception thrown by JS, a rejected promise, or a value of the wrong type.
+pub struct Error {
+    /// Such as `TypeError` or `AbortError`.
+    pub name: str
+    pub message: str
+    /// What was thrown.
+    pub value: Value
+}
+
+pub fn error(name: str, message: str) -> Error {
+    Error { name: name.clone(), message: message.clone(), value: Value.Undefined }
+}
+
+/// The app is being prerendered or tested, not running in a browser.
+pub fn Error.is_unavailable(e: Error) -> bool {
+    e.name == "Unavailable"
+}
+
+pub fn Error.text(e: Error) -> str {
+    "${e.name}: ${e.message}"
+}
+
+fn show_number(n: f64, mut out: str) {
+    if std.f64.is_nan(n) {
+        out.push("NaN")
+        return
+    }
+    if n < 0.0 { out.push("-") }
+    let magnitude = std.f64.abs(n)
+    if std.f64.is_infinite(magnitude) {
+        out.push("Infinity")
+        return
+    }
+    if magnitude >= 1e15 {
+        // Too large for exact digits: the leading one and the power of ten.
+        let leading = magnitude
+        let exponent: u64 = 0
+        while leading >= 10.0 {
+            leading = leading / 10.0
+            exponent += 1
+        }
+        out.push("${leading.to_u64()}e${exponent}")
+        return
+    }
+    let whole = magnitude.to_u64()
+    let millionths = ((magnitude - whole.to_f64()) * 1e6 + 0.5).to_u64()
+    if millionths >= 1_000_000 {
+        whole += 1
+        millionths = 0
+    }
+    out.push("${whole}")
+    if millionths > 0 {
+        let width: u64 = 6
+        while millionths % 10 == 0 {
+            millionths = millionths / 10
+            width -= 1
+        }
+        out.push(".")
+        let digits = "${millionths}"
+        for _ in digits.len()..width {
+            out.push("0")
+        }
+        out.push(digits)
+    }
+}
+
+/// For messages. Numbers are shown to six decimals.
+pub fn Value.show(v: Value) -> str {
+    match v {
+        .Undefined => "Undefined"
+        .Null => "Null"
+        .Bool(b) => "Bool(${b})"
+        .Number(n) => {
+            let out = "Number("
+            show_number(n, mut out)
+            out.push(")")
+            out
+        }
+        .BigInt(n) => "BigInt(${n})"
+        .Text(s) => "String(\"${s}\")"
+        .Object(o) => "Object(${o.id})"
+        .Callback(c) => "Callback(${c.id})"
+        .Node(key) => "Node(${key})"
+        .List(items) => "List(${items.len()})"
+        .Record(fields) => "Record(${fields.len()})"
+        .Bytes(data) => "Bytes(${data.len()})"
+        .Floats(data) => "Floats(${data.len()})"
+        .Missing => "Missing"
+    }
+}
+
+fn wrong_type(wanted: str, value: Value) -> Error {
+    error("TypeError", "expected ${wanted}, got ${value.show()}")
+}
+
+pub fn Value.is_nullish(v: Value) -> bool {
+    match v {
+        .Undefined | .Null => true
+        _ => false
+    }
+}
+
+pub fn Value.text(v: Value) -> str fails { Error } {
+    match v {
+        .Text(s) => s.clone()
+        _ => fail wrong_type("a string", v)
+    }
+}
+
+pub fn Value.number(v: Value) -> f64 fails { Error } {
+    match v {
+        .Number(n) => n
+        .BigInt(n) => n.to_f64()
+        _ => fail wrong_type("a number", v)
+    }
+}
+
+pub fn Value.bool(v: Value) -> bool fails { Error } {
+    match v {
+        .Bool(b) => b
+        _ => fail wrong_type("a boolean", v)
+    }
+}
+
+pub fn Value.object(v: Value) -> Object fails { Error } {
+    match v {
+        .Object(o) => o
+        _ => fail wrong_type("an object", v)
+    }
+}
+
+/// Whether both are the same value. Objects are the same if their handles
+/// are, and each call that returns an object makes a new handle: compare
+/// those in JS, with `Object.is`.
+pub fn Value.same(a: Value, b: Value) -> bool {
+    match a {
+        .Undefined => b is .Undefined
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Number(x) => if b is .Number(y) { x == y } else { false }
+        .BigInt(x) => if b is .BigInt(y) { x == y } else { false }
+        .Text(x) => if b is .Text(y) { x == y } else { false }
+        .Object(x) => if b is .Object(y) { x.id == y.id } else { false }
+        _ => false
+    }
+}
+
+// ---- handles ------------------------------------------------------------------------------
+
+/// Keep a handle for as long as the surrounding view, row or effect run
+/// lives. In `init`, and in `update` outside any of those, that is forever.
+pub fn keep<M, P>(mut cx: scui.Cx<M, P>, o: Object) {
+    if o.id == 0 { return }
+    cx.retain(o.id)
+    let _ = cx.create(scui.K_HANDLE, scui.CLEAN, o.id, 0)
+}
+
+/// Keep a handle until `release`.
+pub fn hold<M, P>(mut cx: scui.Cx<M, P>, o: Object) {
+    cx.retain(o.id)
+}
+
+pub fn release<M, P>(mut cx: scui.Cx<M, P>, o: Object) {
+    cx.drop_ref(o.id)
+}
+
+// ---- arguments ----------------------------------------------------------------------------
+
+/// Start the arguments of a call. `void` says that nobody needs its result,
+/// which lets it join the batch while `cx.queueing` is set. Work out the
+/// arguments first: no other call may come between this and `invoke`.
+pub fn begin<M, P>(mut cx: scui.Cx<M, P>, void: bool) needs { scui.Sys } {
+    cx.arg_queued = void && cx.queueing
+    if cx.arg_queued {
+        cx.arg_start = cx.ops.len()
+        for _ in 0..6 {
+            cx.ops.push(0)
+        }
+    } else {
+        scui.Sys.arg_reset()
+    }
+}
+
+fn word<M, P>(mut cx: scui.Cx<M, P>, w: u32) needs { scui.Sys } {
+    if cx.arg_queued {
+        cx.ops.push(w)
+    } else {
+        scui.Sys.arg_word(w)
+    }
+}
+
+pub fn arg_number<M, P>(mut cx: scui.Cx<M, P>, x: f64) needs { scui.Sys } {
+    if cx.arg_queued {
+        let bits = std.f64.to_bits(x)
+        cx.ops.push(scui.VALUE_NUMBER)
+        cx.ops.push((bits & 0xFFFF_FFFF).to_u32())
+        cx.ops.push((bits >> 32).to_u32())
+    } else {
+        scui.Sys.arg_number(x)
+    }
+}
+
+pub fn arg_text<M, P>(mut cx: scui.Cx<M, P>, text: str) needs { scui.Sys } {
+    if cx.arg_queued {
+        cx.ops.push(scui.VALUE_STRING)
+        cx.ops.push(scui.utf16_len(text))
+        cx.strings.push_str(text)
+    } else {
+        scui.Sys.arg_text(text)
+    }
+}
+
+pub fn arg_bool<M, P>(mut cx: scui.Cx<M, P>, on: bool) needs { scui.Sys } {
+    word(mut cx, if on { scui.VALUE_TRUE } else { scui.VALUE_FALSE })
+}
+
+pub fn arg_object<M, P>(mut cx: scui.Cx<M, P>, o: Object) needs { scui.Sys } {
+    if o.id != 0 && (o.id >= cx.handle_refs.len() || cx.handle_refs[o.id] == 0) {
+        scui.Sys.log("super-crunch-ui: a JS object was used after its batch ended. Keep it with scui.js.keep or scui.js.hold.", 1)
+    }
+    word(mut cx, scui.VALUE_OBJECT)
+    word(mut cx, o.id)
+}
+
+fn arg_name<M, P>(mut cx: scui.Cx<M, P>, name: str) needs { scui.Sys } {
+    if cx.arg_queued {
+        cx.ops.push(scui.VALUE_STATIC)
+        cx.ops.push(scui.Sys.intern(name))
+        cx.ops.push(name.len().to_u32())
+    } else {
+        scui.Sys.arg_name(name)
+    }
+}
+
+/// Any value as the next argument.
+pub fn arg<M, P>(mut cx: scui.Cx<M, P>, value: Value) needs { scui.Sys } {
+    match value {
+        .Undefined => word(mut cx, scui.VALUE_UNDEFINED)
+        .Null => word(mut cx, scui.VALUE_NULL)
+        .Bool(on) => arg_bool(mut cx, on)
+        .Number(x) => arg_number(mut cx, x)
+        .BigInt(n) => {
+            if cx.arg_queued {
+                let bits = std.i64.cast_unsigned(n)
+                cx.ops.push(scui.VALUE_BIGINT)
+                cx.ops.push((bits & 0xFFFF_FFFF).to_u32())
+                cx.ops.push((bits >> 32).to_u32())
+            } else {
+                scui.Sys.arg_bigint(n)
+            }
+        }
+        .Text(s) => arg_text(mut cx, s)
+        .Object(o) => arg_object(mut cx, o)
+        .Callback(c) => {
+            word(mut cx, scui.VALUE_CALLBACK)
+            word(mut cx, c.id)
+        }
+        .Node(key) => {
+            let node = cx.marked(key)
+            if node == scui.NIL {
+                word(mut cx, scui.VALUE_NULL)
+            } else {
+                word(mut cx, scui.VALUE_NODE)
+                word(mut cx, node)
+            }
+        }
+        .List(items) => {
+            word(mut cx, scui.VALUE_ARRAY)
+            word(mut cx, items.len().to_u32())
+            for item in items {
+                arg(mut cx, item)
+            }
+        }
+        .Record(fields) => {
+            word(mut cx, scui.VALUE_RECORD)
+            word(mut cx, fields.len().to_u32())
+            for f in fields {
+                arg_name(mut cx, f.name)
+                arg(mut cx, f.value)
+            }
+        }
+        .Bytes(data) => arg_bytes(mut cx, data, false)
+        .Floats(data) => arg_f32s(mut cx, data, false)
+        .Missing => word(mut cx, scui.VALUE_MISSING)
+    }
+}
+
+// Typed arrays. A copy is what the call gets by default. A view looks
+// straight into wasm memory: only for calls that are done with it when they
+// return. Queued calls always get a copy.
+
+const TYPED_VIEW: u32 = 0x100
+
+/// A `Uint8Array`.
+pub fn arg_bytes<M, P>(mut cx: scui.Cx<M, P>, data: [u8], view: bool) needs { scui.Sys } {
+    if !cx.arg_queued {
+        scui.Sys.arg_u8s(if view { TYPED_VIEW } else { 0 }, data, data.len().to_u32())
+        return
+    }
+    cx.ops.push(scui.VALUE_TYPED)
+    cx.ops.push(0)
+    cx.ops.push(data.len().to_u32())
+    let i: u64 = 0
+    while i < data.len() {
+        let w: u32 = 0
+        for k in 0..4 {
+            if i + k < data.len() { w = w | (data[i + k].to_u32() << (k * 8).to_u32()) }
+        }
+        cx.ops.push(w)
+        i += 4
+    }
+}
+
+/// A `Float32Array`.
+pub fn arg_f32s<M, P>(mut cx: scui.Cx<M, P>, data: [f32], view: bool) needs { scui.Sys } {
+    if !cx.arg_queued {
+        scui.Sys.arg_f32s(6 | (if view { TYPED_VIEW } else { 0 }), data, data.len().to_u32())
+        return
+    }
+    cx.ops.push(scui.VALUE_TYPED)
+    cx.ops.push(6)
+    cx.ops.push((data.len() * 4).to_u32())
+    for x in data {
+        cx.ops.push(std.f32.to_bits(x))
+    }
+}
+
+/// A `Float64Array`.
+pub fn arg_f64s<M, P>(mut cx: scui.Cx<M, P>, data: [f64], view: bool) needs { scui.Sys } {
+    if !cx.arg_queued {
+        scui.Sys.arg_f64s(7 | (if view { TYPED_VIEW } else { 0 }), data, data.len().to_u32())
+        return
+    }
+    cx.ops.push(scui.VALUE_TYPED)
+    cx.ops.push(7)
+    cx.ops.push((data.len() * 8).to_u32())
+    for x in data {
+        let bits = std.f64.to_bits(x)
+        cx.ops.push((bits & 0xFFFF_FFFF).to_u32())
+        cx.ops.push((bits >> 32).to_u32())
+    }
+}
+
+/// A `Uint32Array`.
+pub fn arg_u32s<M, P>(mut cx: scui.Cx<M, P>, data: [u32], view: bool) needs { scui.Sys } {
+    if !cx.arg_queued {
+        scui.Sys.arg_u32s(4 | (if view { TYPED_VIEW } else { 0 }), data, data.len().to_u32())
+        return
+    }
+    cx.ops.push(scui.VALUE_TYPED)
+    cx.ops.push(4)
+    cx.ops.push((data.len() * 4).to_u32())
+    for x in data {
+        cx.ops.push(x)
+    }
+}
+
+/// A `Uint16Array`.
+pub fn arg_u16s<M, P>(mut cx: scui.Cx<M, P>, data: [u16], view: bool) needs { scui.Sys } {
+    if !cx.arg_queued {
+        scui.Sys.arg_u16s(2 | (if view { TYPED_VIEW } else { 0 }), data, data.len().to_u32())
+        return
+    }
+    cx.ops.push(scui.VALUE_TYPED)
+    cx.ops.push(2)
+    cx.ops.push((data.len() * 2).to_u32())
+    let i: u64 = 0
+    while i < data.len() {
+        let w = data[i].to_u32()
+        if i + 1 < data.len() { w = w | (data[i + 1].to_u32() << 16) }
+        cx.ops.push(w)
+        i += 2
+    }
+}
+
+// ---- calls --------------------------------------------------------------------------------
+
+/// The value JS left for us. An object's handle joins the pool of this batch.
+fn result<M, P>(mut cx: scui.Cx<M, P>) -> Value needs { scui.Sys } {
+    let tag = scui.Sys.result_tag()
+    if tag == scui.VALUE_NULL { return .Null }
+    if tag == scui.VALUE_FALSE { return .Bool(false) }
+    if tag == scui.VALUE_TRUE { return .Bool(true) }
+    if tag == scui.VALUE_NUMBER { return .Number(scui.Sys.result_number()) }
+    if tag == scui.VALUE_BIGINT { return .BigInt(scui.Sys.result_bigint()) }
+    if tag == scui.VALUE_STRING {
+        let len = scui.Sys.result_high().to_u64()
+        let bytes: Vec<u8> = Vec.zeroed_u8(len)
+        scui.Sys.result_text(mut bytes)
+        return .Text(std.text.from_utf8_lossy(bytes))
+    }
+    if tag == scui.VALUE_OBJECT {
+        let id = scui.Sys.result_low()
+        cx.retain(id)
+        cx.pool.push(id)
+        return .Object(Object { id })
+    }
+    .Undefined
+}
+
+/// What a thrown value says about itself.
+pub fn thrown<M, P>(mut cx: scui.Cx<M, P>, value: Value) -> Error needs { scui.Sys } {
+    match value {
+        .Object(o) => {
+            let name = leaf_text(mut cx, o, "name")
+            let message = leaf_text(mut cx, o, "message")
+            Error { name, message, value: Value.Object(o) }
+        }
+        .Text(s) => Error { name: "Error", message: s.clone(), value: Value.Text(s.clone()) }
+        // What the host answers when it has no browser APIs.
+        .Undefined => error("Unavailable", "browser APIs cannot be used here")
+        _ => Error { name: "Error", message: value.show(), value: value.clone() }
+    }
+}
+
+// ---- calls that JS cannot answer by calling the app ------------------------------------
+//
+// The calls further down move the app's state to where a nested call finds
+// it, and back: about half a microsecond. These do not, and cost what the
+// call itself costs. They are for the many calls that cannot lead back into
+// the app before they return: reading a property, drawing, arithmetic. If JS
+// calls the app during one anyway (a callback that an array method runs, an
+// event that `click()` or `focus()` fires), that inner call is refused and
+// logged. They are also the calls that `init` can make: there is no model yet.
+
+fn leaf_text<M, P>(mut cx: scui.Cx<M, P>, o: Object, name: str) -> str needs { scui.Sys } {
+    scui.Sys.arg_reset()
+    let threw = scui.Sys.invoke(scui.INVOKE_GET, o.id, name)
+    let value = result(mut cx)
+    if threw != 0 { return "" }
+    match value {
+        .Text(s) => s.clone()
+        _ => ""
+    }
+}
+
+/// Make the call whose arguments were given since `begin`, as a leaf call.
+pub fn invoke_leaf<M, P>(mut cx: scui.Cx<M, P>, op: u32, target: Object, name: str) -> Value needs { scui.Sys } fails { Error } {
+    if cx.arg_queued {
+        queue_call(mut cx, op, target, name)
+        return .Undefined
+    }
+    let threw = scui.Sys.invoke(op, target.id, name)
+    let value = result(mut cx)
+    if threw != 0 { fail thrown(mut cx, value) }
+    value
+}
+
+/// Read a property.
+pub fn get_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    invoke_leaf(mut cx, scui.INVOKE_GET, target, name)?
+}
+
+pub fn set_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, value: Value) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    arg(mut cx, value)
+    let _ = invoke_leaf(mut cx, scui.INVOKE_SET, target, name)?
+}
+
+/// Call a method.
+pub fn call_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg(mut cx, a)
+    }
+    invoke_leaf(mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// Call a method and ignore what it returns. Joins the batch while
+/// `cx.queueing` is set.
+pub fn run_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    for a in args {
+        arg(mut cx, a)
+    }
+    let _ = invoke_leaf(mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// `call_leaf` with numbers as the arguments: no values to build first.
+pub fn call_numbers<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [f64]) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg_number(mut cx, a)
+    }
+    invoke_leaf(mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// `run_leaf` with numbers as the arguments.
+pub fn run_numbers<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [f64]) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    for a in args {
+        arg_number(mut cx, a)
+    }
+    let _ = invoke_leaf(mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// `new target[name](...args)`, as a leaf call.
+pub fn construct_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) -> Object needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg(mut cx, a)
+    }
+    invoke_leaf(mut cx, scui.INVOKE_NEW, target, name)?.object()?
+}
+
+/// `target[key]`, as a leaf call.
+pub fn get_key_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, key: Value) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    arg(mut cx, key)
+    invoke_leaf(mut cx, scui.INVOKE_GET_KEY, target, "")?
+}
+
+/// Call a method that returns a promise, as a leaf call, and wait for it.
+pub fn call_then_leaf<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value], move done: M, move failed: M) needs { scui.Sys } fails { Error } {
+    let promise = call_leaf(mut cx, target, name, args)?
+    wait(mut cx, promise, move done, move failed)?
+}
+
+/// A call that joins the batch: fill in what `begin` left room for.
+fn queue_call<M, P>(mut cx: scui.Cx<M, P>, op: u32, target: Object, name: str) needs { scui.Sys } {
+    let at = cx.arg_start
+    cx.ops[at] = scui.OP_INVOKE
+    cx.ops[at + 1] = op
+    cx.ops[at + 2] = target.id
+    cx.ops[at + 3] = scui.Sys.intern(name)
+    cx.ops[at + 4] = name.len().to_u32()
+    cx.ops[at + 5] = (cx.ops.len() - at - 6).to_u32()
+    cx.arg_queued = false
+}
+
+/// Make the call whose arguments were given since `begin`.
+pub fn invoke<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, op: u32, target: Object, name: str) -> Value needs { scui.Sys } fails { Error } {
+    if cx.arg_queued {
+        queue_call(mut cx, op, target, name)
+        return .Undefined
+    }
+    let handle = scui.Sys.state_get()
+    let threw: u32 = 0
+    if handle == 0 {
+        threw = scui.Sys.invoke(op, target.id, name)
+    } else {
+        // JS may call wasm again before it returns. Leave the state where
+        // that call looks for it, and take it back afterwards.
+        cx.depth += 1
+        let parked = scui.State { m: std.mem.take(mut m), cx: std.mem.replace(mut cx, scui.Cx.new()) }
+        std.hot.box_put<scui.State<A, M, P>>(handle, move parked)
+        threw = scui.Sys.invoke(op, target.id, name)
+        let back = std.hot.box_take<scui.State<A, M, P>>(handle)
+        m = back.m
+        cx = back.cx
+        cx.depth -= 1
+    }
+    let value = result(mut cx)
+    if threw != 0 { fail thrown(mut cx, value) }
+    value
+}
+
+/// Read a property.
+pub fn get<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    invoke(mut m, mut cx, scui.INVOKE_GET, target, name)?
+}
+
+pub fn set<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str, value: Value) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    arg(mut cx, value)
+    let _ = invoke(mut m, mut cx, scui.INVOKE_SET, target, name)?
+}
+
+/// Call a method.
+pub fn call<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg(mut cx, a)
+    }
+    invoke(mut m, mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// Call a method and ignore what it returns. Joins the batch while
+/// `cx.queueing` is set; an error is then logged when the batch is applied.
+pub fn run<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    for a in args {
+        arg(mut cx, a)
+    }
+    let _ = invoke(mut m, mut cx, scui.INVOKE_CALL, target, name)?
+}
+
+/// The element that `cx.mark(key)` marked, as a JS object. It exists once
+/// the batch that created it has been applied: from `cx.after_update` on.
+pub fn element<M, P>(mut cx: scui.Cx<M, P>, key: u32) -> Object needs { scui.Sys } fails { Error } {
+    // `Object(x)` is `x` itself, but as a call it returns a handle for it.
+    call_leaf(mut cx, global(), "Object", [Value.Node(key)])?.object()?
+}
+
+/// `new target[name](...args)`; with `global()`, any constructor.
+pub fn construct<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value]) -> Object needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg(mut cx, a)
+    }
+    invoke(mut m, mut cx, scui.INVOKE_NEW, target, name)?.object()?
+}
+
+/// Call `function`, which has to be one.
+pub fn apply<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, function: Object, args: [Value]) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    for a in args {
+        arg(mut cx, a)
+    }
+    invoke(mut m, mut cx, scui.INVOKE_APPLY, function, "")?
+}
+
+fn truthy<M, P>(mut cx: scui.Cx<M, P>, op: u32, target: Object, name: str) -> bool needs { scui.Sys } {
+    begin(mut cx, false)
+    try {
+        invoke_leaf(mut cx, op, target, name)?.bool()?
+    } catch {
+        Error { .. } => false
+    }
+}
+
+/// `target instanceof globalThis[class]`.
+pub fn is_a<M, P>(mut cx: scui.Cx<M, P>, target: Object, class: str) -> bool needs { scui.Sys } {
+    truthy(mut cx, scui.INVOKE_INSTANCE_OF, target, class)
+}
+
+/// `name in target`, to find out whether a browser supports something.
+pub fn has<M, P>(mut cx: scui.Cx<M, P>, target: Object, name: str) -> bool needs { scui.Sys } {
+    truthy(mut cx, scui.INVOKE_HAS, target, name)
+}
+
+/// `target[key]`, for keys that are not names: indexes, or text from elsewhere.
+pub fn get_key<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, key: Value) -> Value needs { scui.Sys } fails { Error } {
+    begin(mut cx, false)
+    arg(mut cx, key)
+    invoke(mut m, mut cx, scui.INVOKE_GET_KEY, target, "")?
+}
+
+pub fn set_key<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, key: Value, value: Value) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    arg(mut cx, key)
+    arg(mut cx, value)
+    let _ = invoke(mut m, mut cx, scui.INVOKE_SET_KEY, target, "")?
+}
+
+pub fn delete_key<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, key: Value) needs { scui.Sys } fails { Error } {
+    begin(mut cx, true)
+    arg(mut cx, key)
+    let _ = invoke(mut m, mut cx, scui.INVOKE_DELETE, target, "")?
+}
+
+/// The contents of a typed array, `ArrayBuffer` or `DataView`.
+pub fn bytes<M, P>(mut cx: scui.Cx<M, P>, target: Object) -> Vec<u8> needs { scui.Sys } fails { Error } {
+    let len = get_leaf(mut cx, target, "byteLength")?.number()?.to_u64()
+    let out: Vec<u8> = Vec.zeroed_u8(len)
+    scui.Sys.copy_from_js(target.id, 0, mut out)
+    out
+}
+
+/// Copy out of a typed array or buffer, starting at byte `offset`.
+pub fn read_bytes(target: Object, offset: u64, mut into: [u8]) needs { scui.Sys } {
+    scui.Sys.copy_from_js(target.id, offset.to_u32(), mut into)
+}
+
+/// Copy into a typed array or buffer, starting at byte `offset`.
+pub fn write_bytes(target: Object, offset: u64, from: [u8]) needs { scui.Sys } {
+    scui.Sys.copy_to_js(target.id, offset.to_u32(), from)
+}
+
+// ---- callbacks ----------------------------------------------------------------------------
+
+/// A JS function that sends `msg` to `update` when it is called. There,
+/// `cx.args` holds what it was called with, and `reply` sets what it returns.
+///
+/// It lives as long as the view, row or effect run that made it. After that,
+/// or after `forget`, calling the function does nothing.
+pub fn callback<M, P>(mut cx: scui.Cx<M, P>, move msg: M) -> Callback {
+    let k = cx.keep_msg(move msg)
+    let id: u32 = if cx.free_callbacks.try_pop() is .Some(free) {
+        free
+    } else {
+        cx.callbacks.push(scui.NIL)
+        cx.callbacks.len().to_u32() - 1
+    }
+    let node = cx.create(scui.K_CALLBACK, scui.CLEAN, k, id)
+    cx.nodes[node].cursor = scui.NIL
+    cx.callbacks[id] = node
+    Callback { id, node, version: cx.nodes[node].version }
+}
+
+pub fn forget<M, P>(mut cx: scui.Cx<M, P>, c: Callback) {
+    cx.dispose(c.node, c.version)
+}
+
+/// What the JS caller of the callback being run gets back.
+pub fn reply<M, P>(mut cx: scui.Cx<M, P>, move value: Value) {
+    cx.reply = value
+}
+
+/// Argument `index` of the callback being run, `Undefined` if there are fewer.
+pub fn argument<M, P>(cx: scui.Cx<M, P>, index: u64) -> Value {
+    if index < cx.args.len() { cx.args[index].clone() } else { .Undefined }
+}
+
+/// Run a callback. Returns what it replied.
+pub fn run_callback<A: scui.App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, id: u32, block: u32, count: u32, update: (mut A, mut scui.Cx<M, P>, move M) -> ()) -> Value needs { scui.Sys } {
+    let args: Vec<Value> = []
+    for i in 0..count {
+        let _ = scui.Sys.raw_load(block, i)
+        args.push(result(mut cx))
+    }
+    scui.Sys.raw_free(block, count)
+    if id >= cx.callbacks.len() || cx.callbacks[id] == scui.NIL { return .Undefined }
+    let saved_args = std.mem.replace(mut cx.args, move args)
+    let saved_reply = std.mem.replace(mut cx.reply, Value.Undefined)
+    let n = cx.nodes[cx.callbacks[id]]
+    let msg = cx.msgs[n.a].clone()
+    // What it creates belongs to where it was made: for the callbacks of
+    // `wait` and `listen`, which have a node of their own around them, that
+    // is where those were called.
+    let home = n.owner
+    while home != scui.NIL && (cx.nodes[home].kind == scui.K_ONCE || cx.nodes[home].kind == scui.K_LISTENER) {
+        home = cx.nodes[home].owner
+    }
+    let saved = cx.enter(home, cx.version_of(home), scui.NIL)
+    update(mut m, mut cx, move msg)
+    cx.leave(saved)
+    if n.cursor != scui.NIL && cx.alive(n.cursor, n.run) {
+        // It was called: what would have stopped the work is not needed.
+        let child = cx.nodes[n.cursor].child
+        while child != scui.NIL {
+            if cx.nodes[child].kind == scui.K_FINALLY && cx.nodes[child].b == scui.FINAL_IF_ABANDONED {
+                cx.nodes[child].b = scui.FINAL_CALLED_OFF
+            }
+            child = cx.nodes[child].next
+        }
+        cx.dispose(n.cursor, n.run)
+    }
+    cx.args = saved_args
+    std.mem.replace(mut cx.reply, move saved_reply)
+}
+
+/// Listen for an event on a JS object, until the surrounding view, row or
+/// effect run goes away. `msg` is sent with the event as `cx.args[0]`.
+pub fn listen<M, P>(mut cx: scui.Cx<M, P>, target: Object, event: str, move msg: M) needs { scui.Sys } {
+    let node = cx.create(scui.K_LISTENER, scui.CLEAN, scui.NIL, scui.NIL)
+    let version = cx.nodes[node].version
+    let saved = cx.enter(node, version, scui.NIL)
+    let c = callback(mut cx, move msg)
+    cx.leave(saved)
+    let added = try {
+        run_leaf(mut cx, target, "addEventListener", [Value.Text(event.clone()), Value.Callback(c)])?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    if !added {
+        cx.dispose(node, version)
+        return
+    }
+    // The listener keeps its target, to be able to let go of it again.
+    cx.retain(target.id)
+    cx.nodes[node].a = target.id
+    cx.nodes[node].b = c.id
+    cx.nodes[node].run = scui.Sys.intern(event)
+    cx.nodes[node].cursor = event.len().to_u32()
+}
+
+/// What `finally` set up, to call it off.
+@derive(Copy, Eq, std.Default)
+pub struct Final {
+    pub node: u32
+    pub version: u32
+}
+
+/// When the surrounding view, row or effect run goes away, call `method` on
+/// `target`, without arguments: abort a request, close a socket, stop an
+/// observer. The call is part of the batch in which that happens.
+pub fn finally<M, P>(mut cx: scui.Cx<M, P>, target: Object, method: str) -> Final needs { scui.Sys } {
+    let node = cx.create(scui.K_FINALLY, scui.CLEAN, target.id, scui.FINAL_ALWAYS)
+    cx.retain(target.id)
+    cx.nodes[node].run = scui.Sys.intern(method)
+    cx.nodes[node].cursor = method.len().to_u32()
+    Final { node, version: cx.nodes[node].version }
+}
+
+/// The call is no longer needed: the request is answered, the socket closed.
+pub fn call_off<M, P>(mut cx: scui.Cx<M, P>, f: Final) {
+    if !cx.alive(f.node, f.version) || cx.nodes[f.node].kind != scui.K_FINALLY { return }
+    cx.nodes[f.node].b = scui.FINAL_CALLED_OFF
+    cx.dispose(f.node, f.version)
+}
+
+// ---- promises -----------------------------------------------------------------------------
+
+/// Wait for a promise. Then `done` is sent with its value as `cx.args[0]`, or
+/// `failed` with what it was rejected with: `caught` makes an `Error` of that.
+/// Any other value counts as a promise that is already fulfilled.
+///
+/// Neither is sent if the surrounding view, row, effect run or task is gone
+/// by then.
+pub fn wait<M, P>(mut cx: scui.Cx<M, P>, promise: Value, move done: M, move failed: M) needs { scui.Sys } fails { Error } {
+    wait_or(mut cx, promise, move done, move failed, global(), "")?
+}
+
+/// `wait`, for work that can be stopped: if the surroundings go away before
+/// the promise is settled, `method` is called on `target`.
+pub fn wait_or<M, P>(mut cx: scui.Cx<M, P>, promise: Value, move done: M, move failed: M, target: Object, method: str) needs { scui.Sys } fails { Error } {
+    let scope = cx.create(scui.K_ONCE, scui.CLEAN, scui.NIL, scui.NIL)
+    let version = cx.nodes[scope].version
+    let saved = cx.enter(scope, version, scui.NIL)
+    let yes = callback(mut cx, move done)
+    let no = callback(mut cx, move failed)
+    if method.len() > 0 {
+        let stop = finally(mut cx, target, method)
+        cx.nodes[stop.node].b = scui.FINAL_IF_ABANDONED
+    }
+    cx.leave(saved)
+    // Whichever is called takes both with it.
+    cx.nodes[yes.node].cursor = scope
+    cx.nodes[yes.node].run = version
+    cx.nodes[no.node].cursor = scope
+    cx.nodes[no.node].run = version
+    try {
+        let promises = get_leaf(mut cx, global(), "Promise")?.object()?
+        let settled = call_leaf(mut cx, promises, "resolve", [promise.clone()])?.object()?
+        let _ = call_leaf(mut cx, settled, "then", [Value.Callback(yes), Value.Callback(no)])?
+    } catch {
+        e => {
+            cx.dispose(scope, version)
+            fail e
+        }
+    }
+}
+
+/// In the `failed` message of `wait`: the reason as an `Error`.
+pub fn caught<M, P>(mut cx: scui.Cx<M, P>) -> Error needs { scui.Sys } {
+    let reason = argument(cx, 0)
+    thrown(mut cx, reason)
+}
+
+/// Call a method that returns a promise, and wait for it.
+pub fn call_then<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: scui.Cx<M, P>, target: Object, name: str, args: [Value], move done: M, move failed: M) needs { scui.Sys } fails { Error } {
+    let promise = call(mut m, mut cx, target, name, args)?
+    wait(mut cx, promise, move done, move failed)?
+}
+
+/// A promise for JS that the app settles later.
+@derive(Copy, Eq, std.Default)
+pub struct Deferred {
+    pub promise: Object
+    pub parts: Object
+}
+
+/// Make a promise to hand to JS. Settle it with `resolve` or `reject`.
+pub fn deferred<M, P>(mut cx: scui.Cx<M, P>) -> Deferred needs { scui.Sys } fails { Error } {
+    let promises = get_leaf(mut cx, global(), "Promise")?.object()?
+    let parts = call_leaf(mut cx, promises, "withResolvers", [])?.object()?
+    let promise = get_leaf(mut cx, parts, "promise")?.object()?
+    hold(mut cx, parts)
+    Deferred { promise, parts }
+}
+
+pub fn resolve<M, P>(mut cx: scui.Cx<M, P>, d: Deferred, value: Value) needs { scui.Sys } {
+    try {
+        run_leaf(mut cx, d.parts, "resolve", [value.clone()])?
+    } catch {
+        Error { .. } => {}
+    }
+    release(mut cx, d.parts)
+}
+
+pub fn reject<M, P>(mut cx: scui.Cx<M, P>, d: Deferred, error: Error) needs { scui.Sys } {
+    let reason = if error.value is .Undefined { Value.Text(error.message.clone()) } else { error.value.clone() }
+    try {
+        run_leaf(mut cx, d.parts, "reject", [reason])?
+    } catch {
+        Error { .. } => {}
+    }
+    release(mut cx, d.parts)
+}

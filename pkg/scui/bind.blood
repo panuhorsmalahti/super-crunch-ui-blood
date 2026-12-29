@@ -1,0 +1,80 @@
+// What `render` answers with.
+//
+// A binding is evaluated by asking the app's `render` for its part, and
+// `render` answers with one of the `put` calls below. Each compares with what
+// the binding wrote last, and writes to the DOM only if the value changed.
+namespace scui
+
+/// The value is text.
+pub fn Cx.put<M, P>(mut cx: Cx<M, P>, text: str) {
+    let i = cx.cur_bind
+    let b = cx.binds[i]
+    if b.edited == NIL {
+        if cx.bind_last[i] is .Str(old) && old == text { return }
+        cx.bind_last[i] = Val.Str(text.clone())
+    } else {
+        cx.track(b.edited)
+    }
+    if cx.write_op(b.node, b.name, b.target, VALUE_TEXT) { cx.emit_str(text) }
+}
+
+/// The value is a number.
+pub fn Cx.put_u64<M, P>(mut cx: Cx<M, P>, n: u64) {
+    cx.put_i64(n.to_i64())
+}
+
+pub fn Cx.put_i64<M, P>(mut cx: Cx<M, P>, n: i64) {
+    let i = cx.cur_bind
+    let b = cx.binds[i]
+    if b.edited == NIL {
+        if cx.bind_last[i] is .Int(old) && old == n { return }
+        cx.bind_last[i] = Val.Int(n)
+    } else {
+        cx.track(b.edited)
+    }
+    if cx.write_op(b.node, b.name, b.target, VALUE_TEXT) { cx.emit_i64(n) }
+}
+
+pub fn Cx.put_f64<M, P>(mut cx: Cx<M, P>, x: f64) {
+    let i = cx.cur_bind
+    let b = cx.binds[i]
+    if b.edited == NIL {
+        if cx.bind_last[i] is .Num(old) && old == x { return }
+        cx.bind_last[i] = Val.Num(x)
+    } else {
+        cx.track(b.edited)
+    }
+    if cx.write_op(b.node, b.name, b.target, VALUE_TEXT) { cx.emit_f64(x) }
+}
+
+/// The value is a boolean: an attribute that is there or not, `true`/`false`
+/// for `aria-*`, a class that is on or off, a boolean property.
+pub fn Cx.put_bool<M, P>(mut cx: Cx<M, P>, on: bool) {
+    let i = cx.cur_bind
+    let b = cx.binds[i]
+    let kind = if on { VALUE_ON } else { VALUE_OFF }
+    if b.edited == NIL {
+        if cx.bind_last[i] is .Bool(old) && old == on { return }
+        let first = cx.bind_last[i] is .Unset
+        cx.bind_last[i] = Val.Bool(on)
+        if first && absent(b.target, kind, b.preset) { return }
+    } else {
+        cx.track(b.edited)
+    }
+    let _ = cx.write_op(b.node, b.name, b.target, kind)
+}
+
+/// There is no value: the attribute is removed, the text is empty.
+pub fn Cx.put_nothing<M, P>(mut cx: Cx<M, P>) {
+    let i = cx.cur_bind
+    let b = cx.binds[i]
+    if b.edited == NIL {
+        if cx.bind_last[i] is .Nothing { return }
+        let first = cx.bind_last[i] is .Unset
+        cx.bind_last[i] = Val.Nothing
+        if first && absent(b.target, VALUE_NOTHING, b.preset) { return }
+    } else {
+        cx.track(b.edited)
+    }
+    let _ = cx.write_op(b.node, b.name, b.target, VALUE_NOTHING)
+}

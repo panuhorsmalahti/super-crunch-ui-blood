@@ -1,0 +1,984 @@
+// The framework's own tests. They are the tests of the Rust version
+// (`crates/super-crunch-ui/tests/framework.rs` in the history of this
+// repository), one for each test there, under the same name. Each runs an app
+// natively, with a runtime of its own, and checks the DOM it would produce.
+//
+// The Rust tests make their signals, effects and views in closures. Here they
+// are the state, messages and parts of one small app, and `scene` says which
+// of its views a test shows.
+namespace scui.framework_test
+
+// Every view function has its own template number.
+const T_STATIC: u32 = 0
+const T_BATCH: u32 = 1
+const T_CONDITIONAL: u32 = 2
+const T_SHOWN: u32 = 3
+const T_OFF: u32 = 4
+const T_REMOVED: u32 = 5
+const T_FIRST: u32 = 6
+const T_EVENTS: u32 = 7
+const T_EDIT: u32 = 8
+const T_CLASSES: u32 = 9
+const T_PICKED: u32 = 10
+const T_PICKED_ROW: u32 = 11
+const T_SWAP: u32 = 12
+const T_SWAP_ROW: u32 = 13
+const T_RANDOM_SIBLINGS: u32 = 14
+const T_RANDOM_ALONE: u32 = 15
+const T_ITEM: u32 = 16
+const T_MARK: u32 = 17
+const T_TAG: u32 = 18
+const T_DROPPING: u32 = 19
+const T_LOUD: u32 = 20
+
+@derive(Copy, Eq)
+enum Scene {
+    /// No view: signals, memos and effects only.
+    Nothing
+    Static
+    Batch
+    Conditional
+    Removed
+    Events
+    Edit
+    Classes
+    Picked
+    Swap
+    Random
+    Dropping
+}
+
+@derive(Eq)
+struct Item {
+    id: u64
+    text: u64
+    tags: Vec<u64>
+}
+
+struct Model {
+    scene: Scene
+    count: scui.Signal<i64>
+    on: scui.Signal<bool>
+    // Memos and effects.
+    a: scui.Signal<i64>
+    b: scui.Signal<i64>
+    which: scui.Signal<bool>
+    double: scui.Memo<i64>
+    parity: scui.Memo<i64>
+    /// How often each memo was computed.
+    double_runs: u32
+    parity_runs: u32
+    /// How often the effect under test ran.
+    runs: u32
+    /// What the effects saw: `a`, its double, its parity.
+    sums: Vec<(i64, i64, i64)>
+    cleanups: u32
+    words: scui.Signal<Vec<str>>
+    // Events and edits.
+    log: scui.Signal<str>
+    stop: scui.Signal<bool>
+    text: scui.Signal<str>
+    // Lists.
+    numbers: scui.Signal<Vec<u32>>
+    picked: scui.Selector
+    list: scui.Signal<Vec<Item>>
+    siblings: bool
+    rng: u64
+    next: u64
+    // State that goes away with its view.
+    held: i64
+    late: i64
+    dropped: Vec<str>
+}
+
+@derive(Copy)
+enum Msg {
+    /// Start an effect, as `effect(..)` inside `act(..)` does.
+    Effect(Part)
+    SetCount(i64)
+    /// Set the count to 1, 2, ... up to this, one after the other.
+    CountTo(i64)
+    SetA(i64)
+    SetB(i64)
+    SetWhich(bool)
+    SetOn(bool)
+    CleanedUp
+    ClearWords
+    ClickOuter
+    ClickInner
+    SetStop(bool)
+    Edit
+    Pick(u64)
+    /// Replace the numbers by the 500 that start here.
+    Numbers(u32)
+    Swap(u64, u64)
+    Mutate
+    ClearList
+    Dropped(scui.Atom)
+}
+
+@derive(Copy)
+enum Part {
+    Count
+    Title
+    Hidden
+    // Memos and effects.
+    Double
+    Parity
+    Sum
+    ParityOnly
+    Branch
+    // Holes.
+    Shown
+    MaybeFirst
+    First
+    Log
+    Text
+    On
+    Off
+    Width
+    // Lists.
+    PickedRows
+    Picked(u64)
+    SwapRows
+    Number
+    Rows
+    Mark
+    ItemText
+    Tags
+    Loud
+    Hold(scui.Atom)
+}
+
+fn create(mut cx: scui.Cx<Msg, Part>, scene: Scene) -> Model {
+    Model {
+        scene
+        count: cx.signal(0)
+        on: cx.signal(false)
+        a: cx.signal(1)
+        b: cx.signal(2)
+        which: cx.signal(true)
+        double: cx.memo(.Double, 0)
+        parity: cx.memo(.Parity, 0)
+        double_runs: 0
+        parity_runs: 0
+        runs: 0
+        sums: []
+        cleanups: 0
+        words: cx.signal(["x"])
+        log: cx.signal("")
+        stop: cx.signal(false)
+        text: cx.signal("ab")
+        numbers: cx.signal([])
+        picked: cx.selector()
+        list: cx.signal([])
+        siblings: false
+        rng: 1
+        next: 0
+        held: 0
+        late: 0
+        dropped: []
+    }
+}
+
+/// `first`, `first + 1`, ...: `count` numbers.
+fn counting(first: u32, count: u32) -> Vec<u32> {
+    let numbers: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        numbers.push(first + i)
+    }
+    numbers
+}
+
+/// xorshift; enough for test data.
+@overflow(wrap)
+fn below(mut rng: u64, n: u64) -> u64 {
+    rng = rng ^ (rng << 13)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ (rng << 17)
+    rng % n
+}
+
+/// A few random edits of the list: items come, go, move and change.
+fn mutate(mut rng: u64, mut list: Vec<Item>, mut next: u64) {
+    let edits = below(mut rng, 4) + 1
+    for _ in 0..edits {
+        let at = below(mut rng, list.len() + 1)
+        let kind = below(mut rng, 9)
+        match kind {
+            0 => list.clear()
+            1 | 2 => {
+                let count = below(mut rng, 6)
+                for _ in 0..count {
+                    next += 1
+                    list.insert(at, Item { id: next, text: next, tags: [1, 2] }) ?? ()
+                }
+            }
+            3 => {
+                if at < list.len() {
+                    let _ = list.try_remove(at)
+                }
+            }
+            4 => {
+                if list.try_remove(at) is .Some(item) {
+                    let to = below(mut rng, list.len() + 1)
+                    list.insert(to, move item) ?? ()
+                }
+            }
+            5 => list.reverse()
+            6 => {
+                if at < list.len() { list[at].text += 1 }
+            }
+            7 => {
+                if at < list.len() {
+                    let count = below(mut rng, 5)
+                    let tags: Vec<u64> = []
+                    for _ in 0..count {
+                        tags.push(below(mut rng, 8)) // may repeat
+                    }
+                    list[at].tags = tags
+                }
+            }
+            8 => {
+                let i = list.len()
+                while i > 1 {
+                    i -= 1
+                    let other = below(mut rng, i + 1)
+                    list.swap(i, other)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Different whenever what a row shows of its item is.
+fn stamp(item: Item) -> u64 {
+    let stamp = scui.mix(scui.mix(0, item.text), item.tags.len())
+    for tag in item.tags {
+        stamp = scui.mix(stamp, tag)
+    }
+    stamp
+}
+
+/// What the list has to look like, rendered from scratch.
+fn plain(m: Model) -> str {
+    let rows = ""
+    for item in m.list.value {
+        if item.text % 3 == 0 { rows.push("<i></i>") }
+        rows.push("<b>${item.text}</b>")
+        for tag in item.tags {
+            rows.push("<u>${tag}</u>")
+        }
+    }
+    if m.siblings { "<div>a${rows}z</div>" } else { "<div>${rows}</div>" }
+}
+
+fn occurrences(text: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let k: u64 = 0
+        while k < needle.len() && text[at + k] == needle[k] {
+            k += 1
+        }
+        if k == needle.len() {
+            n += 1
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    n
+}
+
+fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) {
+    match msg {
+        .Effect(part) => scui.effect(mut m, mut cx, part)
+        .SetCount(n) => m.count.set(mut cx, n)
+        .CountTo(last) => {
+            let n: i64 = 1
+            while n <= last {
+                m.count.set(mut cx, n)
+                n += 1
+            }
+        }
+        .SetA(n) => m.a.set(mut cx, n)
+        .SetB(n) => m.b.set(mut cx, n)
+        .SetWhich(on) => m.which.set(mut cx, on)
+        .SetOn(on) => m.on.set(mut cx, on)
+        .CleanedUp => m.cleanups += 1
+        .ClearWords => {
+            m.words.value.clear()
+            m.words.touch(mut cx)
+        }
+        .ClickOuter => {
+            m.log.value.push("o")
+            m.log.touch(mut cx)
+        }
+        .ClickInner => {
+            m.log.value.push("i")
+            m.log.touch(mut cx)
+            if m.stop.value { cx.stop_propagation() }
+        }
+        .SetStop(on) => m.stop.set(mut cx, on)
+        // Up to three bytes are accepted.
+        .Edit => {
+            if cx.event.value.len() < 4 {
+                let value = cx.event.value.clone()
+                m.text.set(mut cx, move value)
+            }
+        }
+        .Pick(n) => m.picked.select(mut cx, n)
+        .Numbers(first) => m.numbers.set(mut cx, counting(first, 500))
+        .Swap(a, b) => {
+            m.numbers.value.swap(a, b)
+            m.numbers.touch(mut cx)
+        }
+        .Mutate => {
+            mutate(mut m.rng, mut m.list.value, mut m.next)
+            m.list.touch(mut cx)
+        }
+        .ClearList => {
+            m.list.value.clear()
+            m.list.touch(mut cx)
+        }
+        // What `Drop for Loud` does in the Rust test: it changes a signal. The
+        // atom went with the view, and reads as nothing.
+        .Dropped(held) => {
+            m.late = held.peek_int(mut cx)
+            let n = m.count.value + 1
+            m.count.set(mut cx, n)
+            m.dropped.push("dropped")
+        }
+    }
+}
+
+// ---- views --------------------------------------------------------------------------------
+
+/// `<div class="a" data-x="1">"n=" {count} "!" <b title={..} hidden={..}>"é𝄞"</b></div>`
+fn static_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_STATIC)
+    cx.open("div")
+    cx.attr("class", "a")
+    cx.attr("data-x", "1")
+    cx.text("n=")
+    cx.bind_text(.Count)
+    cx.text("!")
+    cx.open("b")
+    cx.bind_attr("title", .Title)
+    cx.bind_attr("hidden", .Hidden)
+    cx.text("é𝄞")
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<p>{count}</p>`
+fn batch_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_BATCH)
+    cx.open("p")
+    cx.bind_text(.Count)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<div>{show_or(on, shown, off)} <hr/></div>`
+fn conditional_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_CONDITIONAL)
+    cx.open("div")
+    scui.slot(mut m, mut cx, .Shown)
+    cx.open("hr")
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<i>{count}</i> "tail"`, and a message when it goes away.
+fn shown_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.on_cleanup(.CleanedUp)
+    cx.fragment(T_SHOWN)
+    cx.open("i")
+    cx.bind_text(.Count)
+    cx.close()
+    cx.text("tail")
+    scui.end(mut m, mut cx)
+}
+
+fn off_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.fragment(T_OFF)
+    cx.text("off")
+    scui.end(mut m, mut cx)
+}
+
+/// `<p>{a view of the first word, if there is one}</p>`
+fn removed_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_REMOVED)
+    cx.open("p")
+    scui.slot(mut m, mut cx, .MaybeFirst)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<b>{words[0]}</b>`
+fn first_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_FIRST)
+    cx.open("b")
+    cx.bind_text(.First)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<div on:click={..}><button id="b" on:click={..}>{log}</button></div>`
+fn events_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_EVENTS)
+    cx.open("div")
+    cx.on("click", .ClickOuter)
+    cx.open("button")
+    cx.attr("id", "b")
+    cx.on("click", .ClickInner)
+    cx.bind_text(.Log)
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<input id="i" value={text} on:input={..}/>`
+fn edit_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_EDIT)
+    cx.open("input")
+    cx.attr("id", "i")
+    scui.control(mut m, mut cx, "value", .Text, "input", .Edit)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<p class=" a  b a" class:c={on} class:b={!on} style:width={on.then_some("1px")} aria-busy={on}/>`
+fn classes_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_CLASSES)
+    cx.open("p")
+    cx.attr("class", " a  b a")
+    cx.bind_class("c", .On)
+    cx.bind_class("b", .Off)
+    cx.bind_style("width", .Width)
+    cx.bind_attr("aria-busy", .On)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<ul>{each(numbers, .., picked_row)}</ul>`
+fn picked_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_PICKED)
+    cx.open("ul")
+    scui.slot(mut m, mut cx, .PickedRows)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<li class:on={picked.is(n)}>{n}</li>`
+fn picked_row(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u64) {
+    let n = m.numbers.value[index].to_u64()
+    cx.view(T_PICKED_ROW)
+    cx.open("li")
+    cx.bind_class("on", .Picked(n))
+    cx.say_u64(n)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<ul>{each(numbers, .., swap_row)}</ul>`
+fn swap_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_SWAP)
+    cx.open("ul")
+    scui.slot(mut m, mut cx, .SwapRows)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<li>{number}</li>`
+fn swap_row(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_SWAP_ROW)
+    cx.open("li")
+    cx.bind_text(.Number)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<div>"a" {each(list, .., item_row)} "z"</div>`, or the list alone in the
+/// `<div>`, which can then be cleared in one go.
+fn random_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    if m.siblings {
+        cx.view(T_RANDOM_SIBLINGS)
+        cx.open("div")
+        cx.text("a")
+        scui.slot(mut m, mut cx, .Rows)
+        cx.text("z")
+        cx.close()
+    } else {
+        cx.view(T_RANDOM_ALONE)
+        cx.open("div")
+        scui.slot(mut m, mut cx, .Rows)
+        cx.close()
+    }
+    scui.end(mut m, mut cx)
+}
+
+/// A row without a root element, whose parts come and go:
+/// `{an <i/> if text is a multiple of 3} <b>{text}</b> {each(tags, .., tag_view)}`
+fn item_row(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.fragment(T_ITEM)
+    scui.slot(mut m, mut cx, .Mark)
+    cx.open("b")
+    cx.bind_text(.ItemText)
+    cx.close()
+    scui.slot(mut m, mut cx, .Tags)
+    scui.end(mut m, mut cx)
+}
+
+fn mark_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_MARK)
+    cx.open("i")
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<u>{tag}</u>`
+fn tag_view(mut m: Model, mut cx: scui.Cx<Msg, Part>, tag: u64) {
+    cx.view(T_TAG)
+    cx.open("u")
+    cx.say_u64(tag)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `<p>{count} {show(on, loud_view)}</p>`
+fn dropping_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_DROPPING)
+    cx.open("p")
+    cx.bind_text(.Count)
+    scui.slot(mut m, mut cx, .Loud)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// `"x"`, with state of its own that an effect holds: the `Loud` of the Rust
+/// test. What its `Drop` does there, the cleanup message does here.
+fn loud_view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    let held = cx.atom_int(7)
+    cx.on_cleanup(.Dropped(held))
+    scui.effect(mut m, mut cx, .Hold(held))
+    cx.fragment(T_LOUD)
+    cx.text("x")
+    scui.end(mut m, mut cx)
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        match m.scene {
+            .Nothing => {}
+            .Static => static_view(mut m, mut cx)
+            .Batch => batch_view(mut m, mut cx)
+            .Conditional => conditional_view(mut m, mut cx)
+            .Removed => removed_view(mut m, mut cx)
+            .Events => events_view(mut m, mut cx)
+            .Edit => edit_view(mut m, mut cx)
+            .Classes => classes_view(mut m, mut cx)
+            .Picked => picked_view(mut m, mut cx)
+            .Swap => swap_view(mut m, mut cx)
+            .Random => random_view(mut m, mut cx)
+            .Dropping => dropping_view(mut m, mut cx)
+        }
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Count => {
+                let count = m.count.read(mut cx)
+                cx.put_i64(count)
+            }
+            .Title => {
+                let count = m.count.read(mut cx)
+                cx.put("t${count}")
+            }
+            .Hidden => {
+                let count = m.count.read(mut cx)
+                cx.put_bool(count > 1)
+            }
+            .Double => {
+                m.double_runs += 1
+                let a = m.a.read(mut cx)
+                m.double.put(mut cx, a * 2)
+            }
+            .Parity => {
+                m.parity_runs += 1
+                let a = m.a.read(mut cx)
+                m.parity.put(mut cx, a % 2)
+            }
+            // Reads both memos and their input.
+            .Sum => {
+                m.runs += 1
+                let parity = m.parity.id
+                scui.watch(mut m, mut cx, parity)
+                let double = m.double.id
+                scui.watch(mut m, mut cx, double)
+                let a = m.a.read(mut cx)
+                m.sums.push((a, m.double.value, m.parity.value))
+            }
+            .ParityOnly => {
+                let parity = m.parity.id
+                scui.watch(mut m, mut cx, parity)
+                m.sums.push((0, 0, 0))
+            }
+            // Reads `a` or `b`, never both.
+            .Branch => {
+                m.runs += 1
+                if m.which.read(mut cx) {
+                    m.a.track(mut cx)
+                } else {
+                    m.b.track(mut cx)
+                }
+            }
+            .Shown => {
+                let on = m.on.read(mut cx)
+                if cx.same_bool(on) { return }
+                if on {
+                    shown_view(mut m, mut cx)
+                } else {
+                    off_view(mut m, mut cx)
+                }
+            }
+            // Built again whenever the words change.
+            .MaybeFirst => {
+                m.words.track(mut cx)
+                if !m.words.value.is_empty() { first_view(mut m, mut cx) }
+            }
+            // Traps if there is no first word.
+            .First => {
+                m.words.track(mut cx)
+                cx.put(m.words.value[0])
+            }
+            .Log => {
+                m.log.track(mut cx)
+                cx.put(m.log.value)
+            }
+            .Text => {
+                m.text.track(mut cx)
+                cx.put(m.text.value)
+            }
+            .On => {
+                let on = m.on.read(mut cx)
+                cx.put_bool(on)
+            }
+            .Off => {
+                let on = m.on.read(mut cx)
+                cx.put_bool(!on)
+            }
+            .Width => {
+                if m.on.read(mut cx) {
+                    cx.put("1px")
+                } else {
+                    cx.put_nothing()
+                }
+            }
+            .PickedRows => {
+                m.numbers.track(mut cx)
+                for n in m.numbers.value {
+                    cx.key(n.to_u64())
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => picked_row(mut m, mut cx, index) }
+            }
+            .Picked(n) => {
+                let chosen = m.picked.is(mut cx, n)
+                cx.put_bool(chosen)
+            }
+            .SwapRows => {
+                m.numbers.track(mut cx)
+                for n in m.numbers.value {
+                    cx.key(n.to_u64())
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, _ => swap_row(mut m, mut cx) }
+            }
+            .Number => {
+                let row = cx.row()
+                cx.put_u64(m.numbers.value[row].to_u64())
+            }
+            .Rows => {
+                m.list.track(mut cx)
+                for item in m.list.value {
+                    cx.key_stamped(item.id, stamp(item))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, _ => item_row(mut m, mut cx) }
+            }
+            // Built again whenever the item changes.
+            .Mark => {
+                let row = cx.row()
+                if m.list.value[row].text % 3 == 0 { mark_view(mut m, mut cx) }
+            }
+            .ItemText => {
+                let row = cx.row()
+                cx.put_u64(m.list.value[row].text)
+            }
+            // A list in a row of a list. The same tag can be there twice.
+            .Tags => {
+                let row = cx.row()
+                for tag in m.list.value[row].tags {
+                    cx.key(tag)
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index =>
+                    let tag = m.list.value[row].tags[index]
+                    tag_view(mut m, mut cx, tag)
+                }
+            }
+            .Loud => {
+                let on = m.on.read(mut cx)
+                if cx.same_bool(on) { return }
+                if on { loud_view(mut m, mut cx) }
+            }
+            .Hold(held) => m.held = held.int(mut cx)
+        }
+    }
+}
+
+// ---- what the tests do ----------------------------------------------------------------------
+
+fn boot(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+/// `act(..)` of the Rust tests: one batch of changes.
+fn send(mut m: Model, mut cx: scui.Cx<Msg, Part>, msg: Msg) needs { scui.Sys } {
+    scui.send(mut m, mut cx, msg) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+fn fire(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: str, event: str) needs { scui.Sys } {
+    scui.fire(mut m, mut cx, id, event) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+test "static_and_reactive_parts" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Static)
+        m.count.value = 1
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<div class=\"a\" data-x=\"1\">n=1!<b title=\"t1\">é𝄞</b></div>"
+        send(mut m, mut cx, .SetCount(2))
+        assert scui.html(cx) == "<div class=\"a\" data-x=\"1\">n=2!<b hidden=\"\" title=\"t2\">é𝄞</b></div>"
+        // The same value again: nothing is written.
+        send(mut m, mut cx, .SetCount(2))
+        assert cx.ops.is_empty()
+    }
+}
+
+test "many_changes_in_one_batch_write_once" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Batch)
+        boot(mut m, mut cx)
+        send(mut m, mut cx, .CountTo(50))
+        assert scui.html(cx) == "<p>50</p>"
+        // A single SET_TEXT: the op, its node and its text.
+        assert cx.ops.len() == 3
+        assert cx.ops[0] == scui.OP_SET_TEXT
+    }
+}
+
+test "memos_are_lazy_glitch_free_and_cut_off_updates" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Nothing)
+        // Nothing has asked for the memos yet.
+        assert m.double_runs == 0 && m.parity_runs == 0
+        send(mut m, mut cx, .Effect(.Sum))
+        send(mut m, mut cx, .Effect(.ParityOnly))
+        assert m.runs == 1
+        assert m.double_runs == 1 && m.parity_runs == 1
+        send(mut m, mut cx, .SetA(3))
+        // One run although three inputs changed.
+        assert m.runs == 2
+        assert m.double_runs == 2 && m.parity_runs == 2
+        // Parity is unchanged, so the second effect did not run again.
+        assert m.sums == [(1, 2, 1), (0, 0, 0), (3, 6, 1)]
+    }
+}
+
+test "dependencies_follow_the_branch_taken" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Nothing)
+        send(mut m, mut cx, .Effect(.Branch))
+        send(mut m, mut cx, .SetB(5))
+        assert m.runs == 1
+        send(mut m, mut cx, .SetWhich(false))
+        send(mut m, mut cx, .SetA(9))
+        assert m.runs == 2
+        send(mut m, mut cx, .SetB(6))
+        assert m.runs == 3
+    }
+}
+
+test "conditionals_swap_clean_up_and_reuse_ids" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Conditional)
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<div>off<hr></hr></div>"
+        send(mut m, mut cx, .SetOn(true))
+        assert scui.html(cx) == "<div><i>0</i>tail<hr></hr></div>"
+        send(mut m, mut cx, .SetOn(false))
+        let live = cx.live_counts()
+        let nodes = scui.mirror_nodes(cx)
+        let ids = cx.next_node
+        let n: i64 = 100
+        while n < 120 {
+            send(mut m, mut cx, .SetOn(true))
+            send(mut m, mut cx, .SetCount(n))
+            assert scui.html(cx) == "<div><i>${n}</i>tail<hr></hr></div>"
+            send(mut m, mut cx, .SetOn(false))
+            assert scui.html(cx) == "<div>off<hr></hr></div>"
+            n += 1
+        }
+        // Nothing leaks, and no node got an id that was not in use before.
+        assert cx.live_counts() == live
+        assert scui.mirror_nodes(cx) == nodes
+        assert cx.next_node == ids
+        assert m.cleanups == 21
+    }
+}
+
+test "removed_component_does_not_see_the_change_that_removed_it" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Removed)
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<p><b>x</b></p>"
+        // The inner binding indexes a list that just became too short for it.
+        send(mut m, mut cx, .ClearWords)
+        assert scui.html(cx) == "<p></p>"
+    }
+}
+
+test "events_reach_handlers_inside_out" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Events)
+        boot(mut m, mut cx)
+        fire(mut m, mut cx, "b", "click")
+        assert cx.event.result == 0
+        send(mut m, mut cx, .SetStop(true))
+        fire(mut m, mut cx, "b", "click")
+        assert cx.event.result == scui.DISPATCH_STOP_PROPAGATION
+        assert scui.html(cx) == "<div><button id=\"b\">ioi</button></div>"
+    }
+}
+
+test "a_rejected_edit_is_written_back" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Edit)
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<input id=\"i\" .value=\"ab\"></input>"
+        cx.event.value = "abc"
+        fire(mut m, mut cx, "i", "input")
+        assert m.text.value == "abc"
+        cx.event.value = "abcd"
+        fire(mut m, mut cx, "i", "input")
+        assert m.text.value == "abc"
+        // The property has to be asserted again.
+        assert !cx.ops.is_empty()
+        assert cx.ops[0] == scui.OP_SET_PROP_STR
+        assert scui.html(cx) == "<input id=\"i\" .value=\"abc\"></input>"
+    }
+}
+
+test "classes_and_styles" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Classes)
+        m.on.value = true
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<p aria-busy=\"true\" class=\"a c\" width:1px></p>"
+        send(mut m, mut cx, .SetOn(false))
+        assert scui.html(cx) == "<p aria-busy=\"false\" class=\"a b\"></p>"
+    }
+}
+
+test "selector_touches_two_rows" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Picked)
+        m.numbers.value = counting(0, 500)
+        m.picked.select(mut cx, 3)
+        boot(mut m, mut cx)
+        assert scui.html(cx).contains("<li class=\"on\">3</li>")
+        send(mut m, mut cx, .Pick(400))
+        // Two ONLY_CLASS ops, of four words each.
+        assert cx.ops.len() == 8
+        assert cx.ops[0] == scui.OP_ONLY_CLASS && cx.ops[4] == scui.OP_ONLY_CLASS
+        let page = scui.html(cx)
+        assert page.contains("<li class=\"on\">400</li>")
+        assert occurrences(page, "on") == 1
+        // Entries for rows that are gone get swept, and selection still works.
+        let first: u32 = 1000
+        while first < 5000 {
+            send(mut m, mut cx, .Numbers(first))
+            first += 1000
+        }
+        assert cx.selectors[m.picked.index].entries.len() <= 1000
+        send(mut m, mut cx, .Pick(4001))
+        assert scui.html(cx).contains("<li class=\"on\">4001</li>")
+    }
+}
+
+test "swapping_two_rows_moves_two_nodes" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Swap)
+        m.numbers.value = counting(0, 1000)
+        boot(mut m, mut cx)
+        send(mut m, mut cx, .Swap(1, 998))
+        // Two INSERT ops, of three words each.
+        assert cx.ops.len() == 6
+        assert cx.ops[0] == scui.OP_INSERT && cx.ops[3] == scui.OP_INSERT
+        let page = scui.html(cx)
+        assert page.starts_with("<ul><li>0</li><li>998</li><li>2</li>")
+        assert page.ends_with("<li>997</li><li>1</li><li>999</li></ul>")
+    }
+}
+
+/// Nested lists with dynamic roots, checked against rendering from scratch.
+test "random_list_edits_match_a_plain_rendering" {
+    provide { scui.Sys } {
+        let seed: u64 = 1
+        while seed < 60 {
+            let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+            let m = create(mut cx, .Random)
+            m.rng = seed * 7919
+            m.siblings = seed % 2 == 0
+            boot(mut m, mut cx)
+            let empty = cx.live_counts()
+            for _ in 0..80 {
+                send(mut m, mut cx, .Mutate)
+                std.test.assert_eq_str("seed ${seed}", scui.html(cx), plain(m))
+            }
+            send(mut m, mut cx, .ClearList)
+            let end = cx.live_counts()
+            std.test.assert_eq_str("seed ${seed}: leaked", "${end.0} nodes, ${end.1} ids", "${empty.0} nodes, ${empty.1} ids")
+            seed += 1
+        }
+    }
+}
+
+test "dropping_state_may_use_the_runtime" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, .Dropping)
+        m.on.value = true
+        boot(mut m, mut cx)
+        assert scui.html(cx) == "<p>0x</p>"
+        assert m.held == 7
+        send(mut m, mut cx, .SetOn(false))
+        assert m.dropped == ["dropped"]
+        assert m.late == 0
+        assert scui.html(cx) == "<p>1</p>"
+    }
+}

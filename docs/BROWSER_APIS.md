@@ -2,82 +2,140 @@
 
 Wasm code can use every browser API, in three ways:
 
-1. **`super_crunch_ui::web`**, written by hand, for what most apps need. It fits in with
-   signals and stops with the component that uses it.
-2. **`super-crunch-ui-api`**, typed bindings generated from the web standards. Each
-   standard is a Cargo feature.
-3. **`super_crunch_ui::js`**, which reaches any object by name, including what the other
+1. **`scui.web`**, written by hand, for what most apps need. It fits in with
+   signals and stops with the view that uses it.
+2. **`scui.api`**, typed bindings generated from the web standards: the package
+   `pkg/scui_api`, with one file for each standard.
+3. **`scui.js`**, which reaches any object by name, including what the other
    two leave out.
 
-```rust
+```blood
 // 1.
-let user = web::fetch("/api/user").send().await?;
+scui.web.fetch("/api/user").send(mut cx, .Loaded, .Failed)?
 
-// 2. features = ["webaudio"]
-let context = AudioContext::new(None)?;
-context.create_oscillator()?.start(None)?;
+// 2. deps: [.., Dep { name: "scui_api", allow_ffi: true }]
+let context = scui.api.AudioContext.new(mut cx, .None)?
+let tone = context.as_base_audio_context().create_oscillator(mut cx)?
+tone.as_audio_scheduled_source_node().start(mut cx, .None)?
 
 // 3.
-js::global().get("navigator")?.object()?.call("vibrate", (200,))?;
+let navigator = scui.js.get_leaf(mut cx, scui.js.global(), "navigator")?.object()?
+scui.js.run_leaf(mut cx, navigator, "vibrate", [.Number(200.0)])?
 ```
+
+## The typed bindings
+
+`npm run bindings` writes `pkg/scui_api` from the WebIDL of the standards. There
+are no features to switch on: all of it is always there, and only what an app
+calls becomes part of its wasm.
+
+```blood
+let canvas = scui.api.HTMLCanvasElement { object: scui.js.element(mut cx, E_CANVAS)? }
+let gl = scui.api.WebGLRenderingContext { object: canvas.get_context(mut cx, "webgl", .None)?.object()? }
+let buffer = gl.create_buffer(mut cx)?
+gl.bind_buffer(mut cx, scui.api.WebGLRenderingContext.ARRAY_BUFFER, .Some(buffer))?
+scui.js.keep(mut cx, gl.object)
+```
+
+* **A class is a struct around a handle**, `Name { object }`: wrap any
+  `scui.js.Object` in it, and reach the bridge again through `.object`. Nothing
+  checks the class; `scui.js.is_a(mut cx, object, "Name")` does. What a class
+  inherits is on its parents: `canvas.as_html_element()`, `canvas.as_node()`.
+* **A handle lives until the batch it arrived in ends.** Keep one for later with
+  `scui.js.keep` (as long as the surrounding view) or `scui.js.hold` (until
+  `scui.js.release`). The struct is `Copy` and can be stored in the model.
+* **Every call is a leaf call**: it takes `mut cx` and not the model, fails with
+  a `scui.js.Error`, and costs what the crossing costs. If JS calls the app back
+  during a leaf call, that inner call is refused and logged. Where that can happen
+  (`dispatchEvent`, `click()`, a callback that runs before the call returns), use
+  `scui.js.call(mut m, mut cx, x.object, "name", ..)`.
+* **Attributes** are `x.name(mut cx)?` and `x.set_name(mut cx, value)?`.
+  **Static** methods, constructors (`new`) and the members of namespaces take only
+  `mut cx`: `scui.api.CSS.supports(mut cx, "display", "grid")?`. **Constants** are
+  constants: `scui.api.WebGLRenderingContext.ARRAY_BUFFER`. `Window.current(mut cx)`
+  and its like give the global object.
+* **Optional arguments** are `Option`s, and are left out when `.None`. Lists are
+  slices. Where a standard accepts several types, or a buffer, pass a
+  `scui.js.Value`: `.Bytes`, `.Floats`, `.Object(buffer)`. To pass a slice of wasm
+  memory without a copy, make that one call with `scui.js.begin`, `arg_f32s` and
+  `invoke_leaf`, as `examples/media/gl.blood` does.
+* **Results** that may be `null` are `Option`s, and lists are `Vec`s. A promise
+  comes back as the `scui.js.Value` that `scui.js.wait` takes; a callback is a
+  `scui.js.Callback`, made from a message with `scui.js.callback`.
+* **Dictionaries are builders**: `GainOptions.new().gain(0.5)`, with what a standard
+  requires as the arguments of `new`. One that came from JS is read with its
+  `get_` methods.
+* **Enumerations** are enums with `text()` and `from_text()`. `Unknown` is a value
+  newer than the bindings.
+* **Setters, and methods that return nothing, can be batched**: while
+  `cx.queueing` is set they join the current batch.
+* **Names.** A method or argument whose name is a keyword of Blood ends in `_`:
+  `type_`, `loop_`, `clone_`. Overloads have names of their own: `draw_image`,
+  `draw_image_with_dw_and_dh`.
 
 ## Status
 
 - [x] **0. Foundations.** Example apps, the grid, benchmarks, loading, all HTML
   elements, documentation
-- [x] **1. Bridge.** Handles, calls, callbacks, exceptions as `Result`, checks that
+- [x] **1. Bridge.** Handles, calls, callbacks, exceptions as failures, checks that
   nothing leaks
-- [x] **2. Async.** Executor, promises both ways, cancellation with the component
+- [x] **2. Async.** Promises both ways, as messages; what waits stops with its view
 - [x] **3. Essentials.** See the table below
 - [x] **4. Generated bindings** for all web standards
 - [x] **5. Graphics and media.** Canvas, WebGL, WebGPU, audio and video, with
   queued calls; see `examples/media`
 - [x] **6. Workers.** Web workers, `SharedBytes`, and service workers through
-  `super-crunch-ui build --offline`, optionally with a handler in Rust
+  `super-crunch-ui build --offline`, optionally with a handler in Blood
 - [x] **7. Coverage report**, below
 
-Not planned: threads that share the whole Rust heap. They need a nightly compiler
-and a rebuilt standard library.
+Not planned: threads that share the whole heap of the app.
 
 ## The essentials
 
-All of these are tested in Chromium, Firefox and WebKit, except the
-clipboard, which is tested in Chromium only: the others insist on asking the user.
+The browser tests cover all of these, in Chromium, Firefox and WebKit
+(`BROWSER=firefox npm test`), except the clipboard, which is tested in Chromium
+only: the others insist on asking the user.
 
 | need | use |
 |---|---|
-| HTTP | `web::fetch` |
-| data that loads | `web::resource` |
-| local and session storage | `web::stored` for a saved signal, `web::Storage` |
-| addresses and history | `web::Router` with paths or hashes, `web::matches` |
-| WebSocket | `web::Socket` |
-| files and downloads | `web::selected_files`, `dropped_files`, `download`, `ObjectUrl` |
-| title, clipboard, media queries, visibility, element sizes | `web::set_title`, `clipboard_write`, `clipboard_read`, `media_query`, `page_visible`, `viewport_size`, `element_size`, `in_viewport` |
-| workers, shared memory, service worker | `web::Worker`, `run_in_worker`, `SharedBytes`, `register_service_worker` |
-| timers, frames | `set_timeout`, `set_interval`, `sleep`, `next_frame`, `frames` |
-| measuring layout | `after_update`, with `NodeRef::element` |
-| widgets by other libraries | `opaque` on an element |
+| HTTP | `scui.web.fetch` |
+| local and session storage | `scui.web.stored` for a saved value, `scui.web.Store` |
+| addresses and history | `scui.web.router` with paths or hashes, `scui.web.matches` |
+| WebSocket | `scui.web.connect` |
+| files and downloads | `scui.web.selected_files`, `dropped_files`, `download`, `File.url` |
+| title, clipboard, media queries, visibility, element sizes | `scui.web.set_title`, `clipboard_write`, `clipboard_read`, `media_query`, `page_visible`, `viewport_size`, `observe_size`, `observe_visible` |
+| workers, shared memory, service worker | `scui.web.spawn`, `run_in_worker`, `SharedBytes`, `register_service_worker` |
+| timers, frames | `cx.set_timeout`, `cx.set_interval`, `cx.request_frame`, `cx.frames` |
+| measuring layout | `cx.after_update`, with `cx.mark` and `scui.js.element` |
+| widgets by other libraries | `cx.opaque` on an element |
 
 ## Good to know
 
-* **Generated does not mean tested.** All bindings compile. Those for canvas,
-  WebGL, WebGPU, Web Audio and media elements are also run by tests. The rest
+* **Generated does not mean tested.** All bindings are type-checked.
+  `node tools/bindings.mjs --selftest FILE` writes tests that call each of them
+  once where there is no browser, which shows that all of them build. In a
+  browser, tests run the WebGL bindings that `examples/media` uses. The rest
   follow the standards mechanically.
-* **Not every browser has every API.** Check with `object.has("name")`.
+* **Not every browser has every API.** Check with `scui.js.has(mut cx, object, "name")`.
 * **User activation is kept.** Handlers run synchronously, so clipboard,
   fullscreen, popups and sound work from a click.
-* **While prerendering there is no browser.** Calls return an "Unavailable" error.
-* **Move data in bulk.** A call costs 50 to 100 ns. `TypedView` passes a slice
-  without copying it.
+* **While prerendering, and in `blood test`, there is no browser.** Calls fail
+  with an "Unavailable" error.
+* **Move data in bulk.** A leaf call costs about 100 ns; `examples/media`
+  measures it. `scui.js.arg_bytes`, `arg_f32s` and their like pass a slice
+  without copying it, when asked for a view.
 * **Shared memory needs two headers** from the server, `Cross-Origin-Opener-Policy`
   and `Cross-Origin-Embedder-Policy`. `super-crunch-ui dev` sends them; GitHub Pages
   does not.
+* **`blood test media`** and other bare names that are also members of a class
+  here (`media`, `rows`) are ambiguous to `blood test`: say `blood test .` in the
+  package, or `blood test examples/media`.
 
 ## Coverage
 
 <!-- coverage: generated by `npm run bindings`, do not edit below -->
 
-Generated from 349 web standards. The bindings have **2645 types and 11652 members**; 2325 definitions are left out on purpose.
+Generated from 349 web standards. The bindings have **2645 types and 11653 members**; 2325 definitions are left out on purpose.
 
 ### Left out, and what to use instead
 
@@ -87,12 +145,12 @@ Generated from 349 web standards. The bindings have **2645 types and 11652 membe
 | webextensions-browser-global | only for browser extensions |
 | webdriver | only for test automation |
 | testutils | only for tests of browsers themselves |
-| webidl | part of the language: `JsError`, typed arrays |
-| xhr | `web::fetch` |
-| url | plain Rust, without a round trip to JS |
-| urlpattern | `web::matches` |
-| encoding | plain Rust, without a round trip to JS |
-| console | `log` |
+| webidl | part of the bridge: `scui.js.Error`, typed arrays |
+| xhr | `scui.web.fetch` |
+| url | plain Blood, without a round trip to JS |
+| urlpattern | `scui.web.matches` |
+| encoding | plain Blood, without a round trip to JS |
+| console | `scui.log`, `scui.log_error` |
 | wasm-js-api | the framework loads the module |
 | wasm-web-api | the framework loads the module |
 | portals | abandoned |
@@ -101,26 +159,26 @@ Generated from 349 web standards. The bindings have **2645 types and 11652 membe
 
 | types and members | instead |
 |---|---|
-| `FileReader`, `FileReaderSync` | `web::File::text` and `bytes` |
+| `FileReader`, `FileReaderSync` | `scui.web.File.text` and `bytes` |
 | `MutationObserver`, `MutationRecord` | nothing else changes the DOM; the verifier reports it if something does |
-| `ShadowRoot`, `CustomElementRegistry`, `ElementInternals` | a component is a Rust function |
+| `ShadowRoot`, `CustomElementRegistry`, `ElementInternals` | a component is a Blood function |
 | `NodeIterator`, `TreeWalker`, `NodeFilter`, `XPathResult`, `XPathExpression`, `XPathEvaluatorBase`, `XPathEvaluator` | signals: the app knows what it rendered |
 | `XSLTProcessor` | being removed from browsers |
 | `PluginArray`, `MimeTypeArray`, `Plugin`, `MimeType`, `HTMLFrameSetElement`, `HTMLFrameElement`, `HTMLDirectoryElement`, `HTMLFontElement`, `HTMLParamElement`, `External` | obsolete |
 | `HTMLMarqueeElement` | obsolete; CSS animations |
-| `HTMLIFrameElement.connectionAllowlist =`, `HTMLElement.containerTiming =`, `HTMLElement.containerTimingIgnore =`, `HTMLIFrameElement.csp =`, `HTMLElement.overscrollContainer =`, `HTMLElement.overscrollArea =`, `CSSStyleDeclaration.cssText =`, `CSSStyleDeclaration.setProperty`, `CSSStyleDeclaration.removeProperty`, `CSSStyleProperties.cssFloat =`, `Node.nodeValue =`, `Node.textContent =` and 607 more | `view!`: the framework owns the DOM |
-| `Document.execCommand` | deprecated; `web::clipboard_write` for copying |
+| `HTMLIFrameElement.connectionAllowlist =`, `HTMLElement.containerTiming =`, `HTMLElement.containerTimingIgnore =`, `HTMLIFrameElement.csp =`, `HTMLElement.overscrollContainer =`, `HTMLElement.overscrollArea =`, `CSSStyleDeclaration.cssText =`, `CSSStyleDeclaration.setProperty`, `CSSStyleDeclaration.removeProperty`, `CSSStyleProperties.cssFloat =`, `Node.nodeValue =`, `Node.textContent =` and 607 more | a view (`cx.open`, `cx.attr`, `cx.text`): the framework owns the DOM |
+| `Document.execCommand` | deprecated; `scui.web.clipboard_write` for copying |
 | `Document.queryCommandEnabled`, `Document.queryCommandIndeterm`, `Document.queryCommandState`, `Document.queryCommandSupported`, `Document.queryCommandValue` | deprecated |
-| `Window.setTimeout`, `WorkerGlobalScope.setTimeout` | `set_timeout`, `sleep` |
-| `Window.setInterval`, `WorkerGlobalScope.setInterval` | `set_interval` |
-| `Window.structuredClone`, `WorkerGlobalScope.structuredClone` | `Clone` |
-| `onclick` and all other `on...` attributes | `on("event", ..)`, or `on:event` in `view!` |
+| `Window.setTimeout`, `WorkerGlobalScope.setTimeout` | `cx.set_timeout` |
+| `Window.setInterval`, `WorkerGlobalScope.setInterval` | `cx.set_interval` |
+| `Window.structuredClone`, `WorkerGlobalScope.structuredClone` | `.clone()` |
+| `onclick` and all other `on...` attributes | `cx.on("event", msg)` in a view, `scui.js.listen` on any other object |
 
 ### Covered
 
-Every line is a Cargo feature of `super-crunch-ui-api`. Being listed says that the bindings exist, not that all browsers implement the standard: check with `has("...")`.
+Every line is a standard, named as in [webref](https://github.com/w3c/webref), and a file of `pkg/scui_api`: `spec_` and the name, with `_` for `-` (and one more `_` after `_test`, which would make it a file of tests). Being listed says that the bindings exist, not that all browsers implement the standard: check with `scui.js.has`.
 
-| feature | types | members | left out |
+| standard | types | members | left out |
 |---|--:|--:|--:|
 | accelerometer | 5 | 7 | 0 |
 | ambient-light | 1 | 2 | 0 |
@@ -251,7 +309,7 @@ Every line is a Cargo feature of `super-crunch-ui-api`. Being listed says that t
 | handwriting-recognition | 13 | 37 | 0 |
 | hid | 12 | 68 | 3 |
 | hr-time | 4 | 7 | 0 |
-| html | 260 | 1476 | 1129 |
+| html | 260 | 1477 | 1129 |
 | html-media-capture | 0 | 1 | 1 |
 | idle-detection | 4 | 7 | 1 |
 | image-capture | 10 | 88 | 0 |

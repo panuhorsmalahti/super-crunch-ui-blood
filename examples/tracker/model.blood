@@ -1,0 +1,362 @@
+// Data and logic of the issue tracker. Nothing here knows about the UI.
+//
+// `bench/apps/tracker-model.js` is the same thing in JavaScript, for the React
+// and Solid versions: every version works on the same issues, with the same
+// algorithms, and renders the same page.
+namespace tracker
+
+pub const STATUSES: [str; 5] = ["Backlog", "Todo", "In progress", "In review", "Done"]
+pub const PRIORITIES: [str; 4] = ["Urgent", "High", "Medium", "Low"]
+pub const LABELS: [str; 10] = ["bug", "feature", "ui", "api", "docs", "perf", "infra", "security", "mobile", "billing"]
+pub const POINTS: [u8; 6] = [1, 2, 3, 5, 8, 13]
+/// In alphabetical order, so that sorting by assignee is sorting by index.
+pub const PEOPLE: [str; 24] = [
+    "Aino Korhonen", "Alex Chen", "Amara Okafor", "Ben Carter", "Chloe Martin", "Daniel Kim", "Elena Petrova",
+    "Farid Rahimi", "Grace Liu", "Hugo Lindqvist", "Ines Costa", "Jonas Weber", "Kaisa Virtanen", "Liam Murphy",
+    "Maya Patel", "Noah Silva", "Olga Novak", "Pedro Alves", "Quinn Taylor", "Rosa Jimenez", "Sami Laine", "Tara Singh",
+    "Uma Reddy", "Viktor Hansen",
+]
+pub const INITIALS: [str; 24] = [
+    "AK", "AC", "AO", "BC", "CM", "DK", "EP", "FR", "GL", "HL", "IC", "JW", "KV", "LM", "MP", "NS", "ON", "PA", "QT", "RJ",
+    "SL", "TS", "UR", "VH",
+]
+/// Rows on a page of the list.
+pub const PAGE: u64 = 100
+/// Cards shown per column of the board.
+pub const CARDS: u64 = 25
+/// Changes per tick of simulated updates from a server.
+pub const TICK: u64 = 200
+/// Time is counted in minutes.
+pub const NOW: u32 = 30_000_000
+pub const DONE: u8 = 4
+
+const VERBS: [str; 12] = [
+    "Fix", "Add", "Remove", "Refactor", "Investigate", "Improve", "Update", "Document", "Redesign", "Speed up", "Migrate",
+    "Test",
+]
+const THINGS: [str; 20] = [
+    "login redirect", "password reset", "search results", "invoice export", "dark mode", "push notifications", "file upload",
+    "rate limiter", "audit log", "onboarding flow", "billing page", "user avatar", "session timeout", "webhook retries",
+    "date picker", "access tokens", "error messages", "cache invalidation", "email templates", "payment form",
+]
+const CONTEXTS: [str; 12] = [
+    "on mobile", "in Safari", "for admins", "after signup", "in the API", "on slow networks", "for large teams",
+    "in the dashboard", "during checkout", "for guests", "in settings", "on the homepage",
+]
+const STATUS_WEIGHTS: [u8; 20] = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 4]
+const PRIORITY_WEIGHTS: [u8; 20] = [0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3]
+const LABEL_COUNTS: [u8; 8] = [0, 0, 1, 1, 1, 2, 2, 3]
+const OPENERS: [str; 6] = [
+    "Reported by a customer", "Found during testing", "Came up in the retro", "Flagged by monitoring", "Requested by sales",
+    "Spotted in code review",
+]
+const DETAILS: [str; 8] = [
+    "it happens about once a day", "it blocks the next release", "there is a workaround for now",
+    "the logs show nothing unusual", "it only affects new accounts", "the fix looks small",
+    "it needs a design decision first", "support has three tickets about it",
+]
+const COMMENTS: [str; 10] = [
+    "I can reproduce this.", "Looking into it now.", "This is related to the last deploy.", "Can we get a second opinion?",
+    "A fix is on the way.", "Moved to the next sprint.", "Works for me on the latest build.", "Added more details above.",
+    "Needs a test before merging.", "Thanks, that helps.",
+]
+
+@derive(Eq, std.Default)
+pub struct Issue {
+    pub id: u32
+    pub title: str
+    /// Lowercase, for searching.
+    pub title_lc: str
+    pub status: u8
+    pub priority: u8
+    pub assignee: u8
+    pub points: u8
+    /// One bit per label.
+    pub labels: u16
+    pub comments: u8
+    pub updated: u32
+}
+
+pub fn Issue.set_title(mut issue: Issue, title: str) {
+    issue.title = title.clone()
+    issue.title_lc = std.text.lower(title)
+}
+
+/// The generator of the other benchmarks: 24 random bits.
+@overflow(wrap)
+pub fn next(mut seed: u32) -> u64 {
+    seed = seed * 1_664_525 + 1_013_904_223
+    (seed >> 8).to_u64()
+}
+
+/// Issue `id` is at index `id - 1`, always.
+pub fn generate(count: u64) -> Vec<Issue> {
+    let seed: u32 = 1
+    let out: Vec<Issue> = Vec.with_capacity(count)
+    for i in 0..count {
+        let verb = next(mut seed) % 12
+        let thing = next(mut seed) % 20
+        let context = next(mut seed) % 12
+        let title = "${VERBS[verb]} ${THINGS[thing]} ${CONTEXTS[context]}"
+        let status = STATUS_WEIGHTS[next(mut seed) % 20]
+        let priority = PRIORITY_WEIGHTS[next(mut seed) % 20]
+        let assignee = (next(mut seed) % 24).to_u8()
+        let labels: u16 = 0
+        let label_count = LABEL_COUNTS[next(mut seed) % 8]
+        for _ in 0..label_count {
+            let bit: u16 = 1
+            labels = labels | (bit << (next(mut seed) % 10).to_u16())
+        }
+        let points = POINTS[next(mut seed) % 6]
+        let updated = NOW - 1 - (next(mut seed) % 129_600).to_u32()
+        let comments = (next(mut seed) % 7).to_u8()
+        out.push(Issue {
+            id: i.to_u32() + 1
+            title_lc: std.text.lower(title)
+            title
+            status
+            priority
+            assignee
+            points
+            labels
+            comments
+            updated
+        })
+    }
+    out
+}
+
+pub const COL_ID: u8 = 0
+pub const COL_TITLE: u8 = 1
+pub const COL_STATUS: u8 = 2
+pub const COL_PRIORITY: u8 = 3
+pub const COL_ASSIGNEE: u8 = 4
+pub const COL_POINTS: u8 = 5
+pub const COL_UPDATED: u8 = 6
+pub const COLUMN_IDS: [str; 7] = ["id", "title", "status", "priority", "assignee", "points", "updated"]
+pub const COLUMN_LABELS: [str; 7] = ["ID", "Title", "Status", "Priority", "Assignee", "Points", "Updated"]
+
+@derive(Copy, Eq, std.Default)
+pub struct Sort {
+    pub column: u8
+    pub desc: bool
+}
+
+pub const DEFAULT_SORT: Sort = Sort { column: COL_UPDATED, desc: true }
+
+/// The indices of all issues in display order. Equal ones are ordered by id.
+pub fn sort_issues(issues: Vec<Issue>, sort: Sort) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(issues.len())
+    for i in 0..issues.len() {
+        order.push(i.to_u32())
+    }
+    // One comparator that looks at the column, as in the JS and Rust versions.
+    // `sort_by_key` on a number made of column and id is a radix sort, and ten
+    // times faster here: but then this version would be doing something else.
+    order.sort_unstable_by { a, b =>
+        let primary = match sort.column {
+            COL_ID => issues[a].id.cmp(issues[b].id)
+            // By bytes, which for these titles is the order JS strings compare in.
+            COL_TITLE => std.text.cmp(issues[a].title, issues[b].title)
+            COL_STATUS => issues[a].status.cmp(issues[b].status)
+            COL_PRIORITY => issues[a].priority.cmp(issues[b].priority)
+            COL_ASSIGNEE => issues[a].assignee.cmp(issues[b].assignee)
+            COL_POINTS => issues[a].points.cmp(issues[b].points)
+            _ => issues[a].updated.cmp(issues[b].updated)
+        }
+        let ordered = if sort.desc { primary.reverse() } else { primary }
+        ordered.then(issues[a].id.cmp(issues[b].id))
+    }
+    order
+}
+
+pub fn search_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = std.text.lower(query)
+    for term in lower.split_whitespace() {
+        out.push(term.clone())
+    }
+    out
+}
+
+/// Whether `text` contains `term`. A general search prepares itself in a way
+/// that pays off on long texts. These are short, and there are thousands.
+pub fn contains(text: [u8], term: [u8]) -> bool {
+    if term.len() == 0 { return true }
+    if text.len() < term.len() { return false }
+    let last = text.len() - term.len()
+    let first = term[0]
+    let at: u64 = 0
+    while at <= last {
+        if text[at] == first {
+            let k: u64 = 1
+            while k < term.len() && text[at + k] == term[k] {
+                k += 1
+            }
+            if k == term.len() { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+/// No filter on a priority or an assignee.
+pub const ANY: i32 = -1
+
+@derive(Eq)
+pub struct Matched {
+    /// Indices of the issues that pass the filters, in display order.
+    pub order: Vec<u32>
+    /// Per status, what the other filters let through, so that the sidebar can
+    /// show what each status would add.
+    pub facets: [u32; 5]
+    pub points: u32
+}
+
+impl std.Default for Matched {
+    fn default() -> Matched {
+        Matched { order: [], facets: [0, 0, 0, 0, 0], points: 0 }
+    }
+}
+
+/// `statuses` has one bit per status; none set means all.
+pub fn matching(issues: Vec<Issue>, sorted: Vec<u32>, terms: Vec<str>, statuses: u8, priority: i32, assignee: i32) -> Matched {
+    let out = Matched { order: [], facets: [0, 0, 0, 0, 0], points: 0 }
+    for index in sorted {
+        if priority != ANY && priority != issues[index].priority.to_i32() { continue }
+        if assignee != ANY && assignee != issues[index].assignee.to_i32() { continue }
+        let found = true
+        for term in terms {
+            if !contains(issues[index].title_lc, term) {
+                found = false
+                break
+            }
+        }
+        if !found { continue }
+        let status = issues[index].status
+        out.facets[status] += 1
+        let bit: u8 = 1
+        if statuses == 0 || (statuses & (bit << status)) != 0 {
+            out.order.push(index)
+            out.points += issues[index].points.to_u32()
+        }
+    }
+    out
+}
+
+/// What a row or card shows of an issue, as one number: when it is the same,
+/// the row is up to date.
+pub fn stamp(issue: Issue) -> u64 {
+    let s = scui.mix(issue.updated.to_u64(), issue.status.to_u64())
+    let s = scui.mix(s, issue.priority.to_u64())
+    let s = scui.mix(s, issue.assignee.to_u64())
+    let s = scui.mix(s, issue.points.to_u64())
+    let s = scui.mix(s, issue.labels.to_u64())
+    let s = scui.mix(s, issue.comments.to_u64())
+    scui.mix_text(s, issue.title)
+}
+
+@derive(Eq, std.Default)
+pub struct BoardColumn {
+    /// The first cards of the column: indices of their issues, and what
+    /// each showed when this was worked out.
+    pub cards: Vec<u32>
+    pub stamps: Vec<u64>
+    /// How many it has in all.
+    pub count: u32
+}
+
+pub fn board_columns(issues: Vec<Issue>, matched: Vec<u32>) -> Vec<BoardColumn> {
+    let columns: Vec<BoardColumn> = []
+    for _ in 0..5 {
+        columns.push(BoardColumn { cards: [], stamps: [], count: 0 })
+    }
+    for index in matched {
+        let status = issues[index].status
+        if columns[status].count < CARDS {
+            columns[status].cards.push(index)
+            columns[status].stamps.push(stamp(issues[index]))
+        }
+        columns[status].count += 1
+    }
+    columns
+}
+
+/// A batch of changes as a server would push them.
+pub fn tick(mut issues: Vec<Issue>, mut seed: u32, now: u32) {
+    for _ in 0..TICK {
+        let i = next(mut seed) % issues.len()
+        issues[i].updated = now
+        let kind = next(mut seed) % 4
+        if kind == 0 {
+            issues[i].status = (issues[i].status + 1) % 5
+        } else if kind == 1 {
+            issues[i].priority = (next(mut seed) % 4).to_u8()
+        } else if kind == 2 {
+            issues[i].assignee = (next(mut seed) % 24).to_u8()
+        } else if issues[i].comments < 8 {
+            issues[i].comments += 1
+        }
+    }
+}
+
+/// 1234567 as "1,234,567".
+pub fn fmt(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn ago(now: u32, then: u32) -> str {
+    if now <= then { return "just now" }
+    let minutes = now - then
+    if minutes < 60 { return "${minutes}m ago" }
+    if minutes < 1440 { return "${minutes / 60}h ago" }
+    "${minutes / 1440}d ago"
+}
+
+/// The indices of the labels in `mask`.
+pub fn labels_of(mask: u16) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bit: u16 = 1
+    for k in 0..10 {
+        if (mask & (bit << k.to_u16())) != 0 { out.push(k) }
+    }
+    out
+}
+
+pub fn description(issue: Issue) -> str {
+    let id = issue.id.to_u64()
+    "${OPENERS[id % 6]}: ${DETAILS[(id * 7) % 8]}, and ${DETAILS[(id * 3 + 1) % 8]}."
+}
+
+@derive(Copy, Eq, std.Default)
+pub struct Comment {
+    pub key: u32
+    pub author: u64
+    pub at: u32
+    /// Which of the texts.
+    pub text: u64
+}
+
+pub fn Comment.words(c: Comment) -> str {
+    COMMENTS[c.text]
+}
+
+pub fn activity(issue: Issue) -> Vec<Comment> {
+    let id = issue.id.to_u64()
+    let out: Vec<Comment> = []
+    for k in 0..issue.comments.to_u64() {
+        out.push(Comment {
+            key: k.to_u32()
+            author: (id * 7 + k * 13) % 24
+            at: NOW - 1 - ((id * 97 + k * 389) % 129_600).to_u32()
+            text: (id + k * 3) % 10
+        })
+    }
+    out
+}

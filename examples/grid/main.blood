@@ -1,0 +1,253 @@
+// A wall of boxes that keep switching between red and green, one DOM element
+// each. The controls set how many boxes there are and how many change per frame.
+namespace grid
+
+const APP: u32 = 0
+const BOX: u32 = 1
+
+/// Frame statistics, refreshed four times a second.
+@derive(Copy)
+pub struct Stats {
+    pub fps: f64 = 0.0
+    /// Milliseconds from the start of a frame until the DOM is up to date.
+    pub work: f64 = 0.0
+    pub worst: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Meter {
+    pub since: f64 = 0.0
+    pub frames: u32 = 0
+    pub work: f64 = 0.0
+    pub last: f64 = 0.0
+    pub worst: f64 = 0.0
+}
+
+fn Meter.frame(mut meter: Meter, start: f64, work: f64) -> Option<Stats> {
+    if meter.last > 0.0 {
+        if start - meter.last > meter.worst { meter.worst = start - meter.last }
+    } else {
+        meter.since = start
+    }
+    meter.last = start
+    meter.frames += 1
+    meter.work += work
+    let elapsed = start - meter.since
+    if elapsed < 250.0 { return .None }
+    let stats = Stats {
+        fps: (meter.frames - 1).to_f64() * 1000.0 / elapsed
+        work: meter.work / meter.frames.to_f64()
+        worst: meter.worst
+    }
+    meter = Meter { since: start, last: start, frames: 1 }
+    .Some(stats)
+}
+
+pub struct Model {
+    pub size: scui.Signal<u64>
+    pub percent: scui.Signal<u64>
+    pub running: scui.Signal<bool>
+    pub stats: scui.Signal<Stats>
+    pub rng: u32
+    /// The boxes on screen now. One box is one piece of state: flipping it
+    /// touches exactly one element.
+    pub live: Vec<scui.Atom>
+    pub meter: Meter
+    /// When the frame being measured started.
+    pub started: f64
+}
+
+@derive(Copy)
+pub enum Msg {
+    Step
+    Measure
+    SetPercent
+    SetSize
+    Toggle
+}
+
+@derive(Copy)
+pub enum Part {
+    Running
+    Fps
+    Work
+    Percent
+    Size
+    ToggleLabel
+    Boxes
+    On(scui.Atom)
+}
+
+@overflow(wrap)
+fn next(mut m: Model) -> u32 {
+    m.rng = m.rng ^ (m.rng << 13)
+    m.rng = m.rng ^ (m.rng >> 17)
+    m.rng = m.rng ^ (m.rng << 5)
+    m.rng
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    Model {
+        size: cx.signal(300)
+        percent: cx.signal(10)
+        running: cx.signal(true)
+        stats: cx.signal(Stats {})
+        rng: 0x2545_F491
+        live: []
+        meter: Meter {}
+        started: 0.0
+    }
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Step => {
+            let start = scui.Sys.now()
+            let count = m.live.len()
+            for _ in 0..count * m.percent.value / 100 {
+                let atom = m.live[next(mut m).to_u64() % count]
+                let on = atom.peek_bool(mut cx)
+                atom.set_bool(mut cx, !on)
+            }
+            // Once the DOM is updated, so that all of the framework's work counts.
+            m.started = start
+            cx.after_update(.Measure)
+        }
+        .Measure => {
+            let work = scui.Sys.now() - m.started
+            if m.meter.frame(m.started, work) is .Some(report) {
+                m.stats.value = report
+                m.stats.touch(mut cx)
+            }
+        }
+        .SetPercent => m.percent.set(mut cx, std.text.parse_u64(cx.event.value) ?? 10)
+        .SetSize => m.size.set(mut cx, std.text.parse_u64(cx.event.value) ?? 300)
+        .Toggle => m.running.set(mut cx, !m.running.value)
+    }
+}
+
+fn cell(mut m: Model, mut cx: scui.Cx<Msg, Part>, on: scui.Atom) {
+    cx.view(BOX)
+    cx.open("i")
+    cx.bind_class("on", .On(on))
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn option(mut cx: scui.Cx<Msg, Part>, value: str, label: str) {
+    cx.open("option")
+    cx.attr("value", value)
+    cx.text(label)
+    cx.close()
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        scui.effect(mut m, mut cx, .Running)
+
+        cx.fragment(APP)
+        cx.open("header")
+        cx.open("h1")
+        cx.text("super-crunch-ui")
+        cx.close()
+        cx.open("output")
+        cx.attr("id", "fps")
+        cx.bind_text(.Fps)
+        cx.close()
+        cx.open("span")
+        cx.text("fps")
+        cx.close()
+        cx.open("span")
+        cx.bind_text(.Work)
+        cx.close()
+        cx.open("label")
+        cx.text("Changing per frame ")
+        cx.open("input")
+        cx.attr("id", "percent")
+        cx.attr("type", "range")
+        cx.attr("min", "1")
+        cx.attr("max", "100")
+        scui.control(mut m, mut cx, "value", .Percent, "input", .SetPercent)
+        cx.close()
+        cx.bind_text(.Percent)
+        cx.text("%")
+        cx.close()
+        cx.open("label")
+        cx.text("Grid ")
+        cx.open("select")
+        cx.attr("id", "size")
+        cx.bound()
+        option(mut cx, "50", "50 x 50")
+        option(mut cx, "100", "100 x 100")
+        option(mut cx, "150", "150 x 150")
+        option(mut cx, "200", "200 x 200")
+        option(mut cx, "300", "300 x 300")
+        // After the options: a `<select>` needs them first.
+        scui.control(mut m, mut cx, "value", .Size, "change", .SetSize)
+        cx.close()
+        cx.close()
+        cx.open("button")
+        cx.attr("id", "toggle")
+        cx.on("click", .Toggle)
+        cx.bind_text(.ToggleLabel)
+        cx.close()
+        cx.close()
+        cx.open("main")
+        cx.attr("id", "grid")
+        cx.bind_style("--size", .Size)
+        scui.slot(mut m, mut cx, .Boxes)
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Running => {
+                if m.running.read(mut cx) {
+                    m.meter = Meter {}
+                    let _ = cx.frames(.Step)
+                }
+            }
+            .Fps => {
+                let stats = m.stats.read(mut cx)
+                let text = ""
+                text.push_f64_ties_even(stats.fps, 0)
+                cx.put(text)
+            }
+            .Work => {
+                let stats = m.stats.read(mut cx)
+                let text = "update "
+                text.push_f64_ties_even(stats.work, 2)
+                text.push(" ms, worst frame ")
+                text.push_f64_ties_even(stats.worst, 1)
+                text.push(" ms")
+                cx.put(text)
+            }
+            .Percent => {
+                let percent = m.percent.read(mut cx)
+                cx.put_u64(percent)
+            }
+            .Size => {
+                let size = m.size.read(mut cx)
+                cx.put_u64(size)
+            }
+            .ToggleLabel => {
+                let running = m.running.read(mut cx)
+                cx.put(if running { "Pause" } else { "Run" })
+            }
+            .Boxes => {
+                let size = m.size.read(mut cx)
+                m.live.clear()
+                for _ in 0..size * size {
+                    let on = cx.atom_bool((next(mut m) & 1) == 0)
+                    m.live.push(on)
+                    cell(mut m, mut cx, on)
+                }
+            }
+            .On(on) => {
+                let lit = on.bool(mut cx)
+                cx.put_bool(lit)
+            }
+        }
+    }
+}

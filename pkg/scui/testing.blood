@@ -1,0 +1,33 @@
+// Helpers for tests, which run natively: the mirror stands in for the browser.
+namespace scui
+
+/// The contents of the root as HTML-like text.
+pub fn html<M, P>(cx: Cx<M, P>) -> str {
+    cx.mirror.html()
+}
+
+/// Build the app's view, as `ww_start` does.
+pub fn boot<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    run_start(mut m, mut cx, update)
+}
+
+/// Dispatch an event to the element with this `id` attribute, as JS would.
+/// `cx.event` is the event: set `cx.event.value` and the like before.
+pub fn fire<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: str, event_type: str, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let handlers = cx.mirror.handlers(id, event_type)
+    cx.begin_batch()
+    cx.event.result = 0
+    run_handlers(mut m, mut cx, handlers, update)
+    finish(mut m, mut cx, update)
+}
+
+/// Send a message to `update`, as one batch.
+pub fn send<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, move msg: M, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    cx.begin_batch()
+    update(mut m, mut cx, move msg)
+    finish(mut m, mut cx, update)
+}
+
+pub fn mirror_nodes<M, P>(cx: Cx<M, P>) -> u64 {
+    cx.mirror.node_count()
+}

@@ -1,0 +1,38 @@
+namespace scui.web
+
+fn values(pattern: str, path: str) -> str {
+    let found = matches(pattern, path)
+    let .Some(params) = found else { return "no" }
+    let out = "yes"
+    for v in params.values {
+        out.push(" [${v}]")
+    }
+    out
+}
+
+test "patterns" {
+    assert values("/", "/") == "yes"
+    assert values("/", "/x") == "no"
+    assert values("/users/:id", "/users/7?tab=1") == "yes [7]"
+    assert values("/users/:id", "/users/") == "no"
+    assert values("/users/:id", "/users/7/edit") == "no"
+    assert values("/users/:id/edit", "/users/%C3%A9%20x/edit") == "yes [é x]"
+    assert values("/files/*path", "/files/a/b%2Fc") == "yes [a/b/c]"
+    let params = matches("/a/:x", "/a/1") ?? Params { names: [], values: [] }
+    assert params.get("x") == Option.Some("1")
+    assert params.get("y") == Option.None
+}
+
+test "decoding is forgiving" {
+    assert decode("100%", false) == "100%"
+    assert decode("%zz+a", true) == "%zz a"
+    assert decode("a+b", false) == "a+b"
+}
+
+test "query parameters" {
+    assert query_of("/users/7?tab=a%20b&x", "tab") == Option.Some("a b")
+    assert query_of("/users/7?tab=a%20b&x", "x") == Option.Some("")
+    assert query_of("/users/7?tab=a+b", "tab") == Option.Some("a b")
+    assert query_of("/users/7", "tab") == Option.None
+    assert query_of("/users/7?other=1", "tab") == Option.None
+}

@@ -1,0 +1,581 @@
+// Form controls, focus, strings, fragments in a keyed list, events, timers,
+// and classes and styles: one section each.
+namespace testapp
+
+const SAMPLES: [str; 4] = [
+    "\u{feff}starts with a BOM",
+    "é ü 漢字 🎉 \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} 𝄞",
+    "<b>&amp; \"quotes\" 'n' \u{0} nul \r\n\ttab\u{a0}",
+    "",
+]
+
+@derive(std.Default)
+pub struct Basic {
+    // Inputs.
+    /// Accepts digits only, so other edits have to be undone in the DOM.
+    pub digits: scui.Signal<str>
+    pub locked: scui.Signal<bool>
+    pub choice: scui.Signal<str>
+    pub text: scui.Signal<str>
+    pub committed: scui.Signal<str>
+    // Focus.
+    pub open: scui.Signal<bool>
+    pub blurs: scui.Signal<u64>
+    pub focused: scui.Signal<u64>
+    // Strings.
+    pub which: scui.Signal<u64>
+    pub long: scui.Memo<str>
+    // Fragments.
+    pub items: scui.Signal<Vec<u32>>
+    // Events.
+    pub log: scui.Signal<str>
+    // Timers.
+    pub ticks: scui.Signal<u64>
+    pub running: scui.Signal<bool>
+    pub late: scui.Signal<bool>
+    // Styles.
+    pub n: scui.Signal<u64>
+}
+
+@derive(Copy)
+pub enum BasicMsg {
+    // Inputs.
+    EditDigits
+    FortyTwo
+    SetChoice
+    SetText
+    Commit
+    // Focus.
+    Open
+    Focused
+    Blurred
+    FieldKey
+    // Strings.
+    NextString
+    // Fragments.
+    Reverse
+    Rotate
+    Shrink
+    Grow
+    // Events.
+    ClickSection
+    Enter
+    ClickLink
+    ClickStop
+    Key
+    ClearLog
+    // Timers.
+    StartTimer
+    StopTimer
+    Tick
+    Late
+    // Styles.
+    Restyle
+}
+
+@derive(Copy)
+pub enum BasicPart {
+    // Inputs.
+    Digits
+    Locked
+    Choice
+    Text
+    Committed
+    // Focus.
+    Field
+    FieldValue
+    Focused
+    Blurs
+    // Strings.
+    Long
+    Sample
+    LongText
+    // Fragments.
+    List
+    Item
+    Even
+    // Events.
+    Log
+    // Timers.
+    Running
+    Ticks
+    Late
+    // Styles.
+    Odd
+    Width
+    Gap
+    Background
+}
+
+/// 0, 1, 2, ...: `count` numbers.
+fn counting(count: u32) -> Vec<u32> {
+    let items: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        items.push(i)
+    }
+    items
+}
+
+/// Move the first `by` items to the end.
+fn rotate_left(mut items: Vec<u32>, by: u64) {
+    let count = items.len()
+    if count == 0 { return }
+    let old = items.clone()
+    for i in 0..count {
+        items[i] = old[(i + by) % count]
+    }
+}
+
+fn all_digits(text: [u8]) -> bool {
+    for b in text {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+pub fn basic_init(mut cx: scui.Cx<Msg, Part>) -> Basic {
+    Basic {
+        digits: cx.signal("1")
+        locked: cx.signal(true)
+        choice: cx.signal("b")
+        text: cx.signal("line 1\nline 2")
+        committed: cx.signal("x")
+        open: cx.signal(false)
+        blurs: cx.signal(0)
+        focused: cx.signal(0)
+        which: cx.signal(0)
+        long: cx.memo(.Basic(.Long), "")
+        items: cx.signal(counting(6))
+        log: cx.signal("")
+        ticks: cx.signal(0)
+        running: cx.signal(false)
+        late: cx.signal(false)
+        n: cx.signal(1)
+    }
+}
+
+/// One more word in the log of the events section.
+fn note(mut m: Model, mut cx: scui.Cx<Msg, Part>, word: str) {
+    m.basic.log.value.push(word)
+    m.basic.log.value.push(" ")
+    m.basic.log.touch(mut cx)
+}
+
+pub fn basic_update(mut m: Model, mut cx: scui.Cx<Msg, Part>, msg: BasicMsg) {
+    match msg {
+        .EditDigits => {
+            if all_digits(cx.event.value) {
+                let value = cx.event.value.clone()
+                m.basic.digits.set(mut cx, move value)
+            }
+        }
+        .FortyTwo => m.basic.digits.set(mut cx, "42")
+        .SetChoice => {
+            let value = cx.event.value.clone()
+            m.basic.choice.set(mut cx, move value)
+        }
+        .SetText => {
+            let value = cx.event.value.clone()
+            m.basic.text.set(mut cx, move value)
+        }
+        .Commit => {
+            let value = std.text.upper(cx.event.value)
+            m.basic.committed.set(mut cx, move value)
+        }
+        .Open => m.basic.open.set(mut cx, true)
+        .Focused => {
+            let count = m.basic.focused.value + 1
+            m.basic.focused.set(mut cx, count)
+        }
+        .Blurred => {
+            let count = m.basic.blurs.value + 1
+            m.basic.blurs.set(mut cx, count)
+        }
+        .FieldKey => {
+            if cx.event.key == "Escape" { m.basic.open.set(mut cx, false) }
+        }
+        .NextString => {
+            let next = (m.basic.which.value + 1) % 4
+            m.basic.which.set(mut cx, next)
+        }
+        .Reverse => {
+            m.basic.items.value.reverse()
+            m.basic.items.touch(mut cx)
+        }
+        .Rotate => {
+            rotate_left(mut m.basic.items.value, 2)
+            m.basic.items.touch(mut cx)
+        }
+        .Shrink => {
+            if m.basic.items.value.len() > 2 { m.basic.items.value.truncate(2) }
+            m.basic.items.touch(mut cx)
+        }
+        .Grow => m.basic.items.set(mut cx, counting(9))
+        .ClickSection => note(mut m, mut cx, "section")
+        .Enter => note(mut m, mut cx, "enter")
+        .ClickLink => {
+            cx.prevent_default()
+            note(mut m, mut cx, "link")
+        }
+        .ClickStop => {
+            cx.stop_propagation()
+            note(mut m, mut cx, "stop")
+        }
+        .Key => {
+            let word = ""
+            if cx.event.ctrl() { word.push("ctrl+") }
+            word.push(cx.event.key)
+            note(mut m, mut cx, word)
+        }
+        .ClearLog => {
+            cx.stop_propagation()
+            m.basic.log.set(mut cx, "")
+        }
+        .StartTimer => {
+            m.basic.running.set(mut cx, true)
+            let _ = cx.set_timeout(20.0, .Basic(.Late))
+        }
+        .StopTimer => m.basic.running.set(mut cx, false)
+        .Tick => {
+            let ticks = m.basic.ticks.value + 1
+            m.basic.ticks.set(mut cx, ticks)
+        }
+        .Late => m.basic.late.set(mut cx, true)
+        .Restyle => {
+            let n = m.basic.n.value + 1
+            m.basic.n.set(mut cx, n)
+        }
+    }
+}
+
+// ---- views --------------------------------------------------------------------------------
+
+fn button(mut cx: scui.Cx<Msg, Part>, id: str, label: str, msg: BasicMsg) {
+    cx.open("button")
+    cx.attr("id", id)
+    cx.on("click", .Basic(msg))
+    cx.text(label)
+    cx.close()
+}
+
+fn output(mut cx: scui.Cx<Msg, Part>, id: str, part: BasicPart) {
+    cx.open("output")
+    cx.attr("id", id)
+    cx.bind_text(.Basic(part))
+    cx.close()
+}
+
+fn option(mut cx: scui.Cx<Msg, Part>, value: str, label: str) {
+    cx.open("option")
+    cx.attr("value", value)
+    cx.text(label)
+    cx.close()
+}
+
+/// Controls show the state, not the edit.
+fn inputs(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_INPUTS)
+    cx.open("section")
+    cx.open("input")
+    cx.attr("id", "digits")
+    scui.control(mut m, mut cx, "value", .Basic(.Digits), "input", .Basic(.EditDigits))
+    cx.close()
+    output(mut cx, "digits-out", .Digits)
+    cx.open("input")
+    cx.attr("id", "locked")
+    cx.attr("type", "checkbox")
+    scui.control_only(mut m, mut cx, "checked", .Basic(.Locked))
+    cx.close()
+    cx.open("select")
+    cx.attr("id", "choice")
+    cx.bound()
+    option(mut cx, "a", "A")
+    option(mut cx, "b", "B")
+    option(mut cx, "c", "C")
+    // After the options: a `<select>` needs them first.
+    scui.control(mut m, mut cx, "value", .Basic(.Choice), "input", .Basic(.SetChoice))
+    cx.close()
+    output(mut cx, "choice-out", .Choice)
+    cx.open("textarea")
+    cx.attr("id", "text")
+    scui.control(mut m, mut cx, "value", .Basic(.Text), "input", .Basic(.SetText))
+    cx.close()
+    output(mut cx, "text-out", .Text)
+    cx.open("input")
+    cx.attr("id", "committed")
+    scui.control(mut m, mut cx, "value", .Basic(.Committed), "change", .Basic(.Commit))
+    cx.close()
+    button(mut cx, "set-digits", "42", .FortyTwo)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// Removing a focused element fires `blur` in the middle of a batch.
+fn focus(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_FOCUS)
+    cx.open("section")
+    button(mut cx, "open", "open", .Open)
+    scui.slot(mut m, mut cx, .Basic(.Field))
+    cx.open("output")
+    cx.attr("id", "focus-out")
+    cx.bind_text(.Basic(.Focused))
+    cx.text("/")
+    cx.bind_text(.Basic(.Blurs))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn field(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_FIELD)
+    cx.open("input")
+    cx.attr("id", "field")
+    cx.mark(E_FIELD)
+    cx.on("focus", .Basic(.Focused))
+    cx.on("blur", .Basic(.Blurred))
+    cx.on("keydown", .Basic(.FieldKey))
+    scui.control_only(mut m, mut cx, "value", .Basic(.FieldValue))
+    cx.close()
+    scui.end(mut m, mut cx)
+    cx.focus_and_select(E_FIELD)
+}
+
+fn strings(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_STRINGS)
+    cx.open("section")
+    button(mut cx, "next-string", "next", .NextString)
+    cx.open("p")
+    cx.attr("id", "string")
+    cx.bind_attr("title", .Basic(.Sample))
+    cx.bind_text(.Basic(.Sample))
+    cx.close()
+    cx.open("p")
+    cx.attr("id", "after-string")
+    cx.text("after")
+    cx.close()
+    cx.open("p")
+    cx.attr("id", "long")
+    cx.attr("hidden", "")
+    cx.bind_text(.Basic(.LongText))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// Fragments that move as a unit, inside a keyed list.
+fn fragments(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_FRAGMENTS)
+    cx.open("section")
+    button(mut cx, "reverse", "reverse", .Reverse)
+    button(mut cx, "rotate", "rotate", .Rotate)
+    button(mut cx, "shrink", "shrink", .Shrink)
+    button(mut cx, "grow", "grow", .Grow)
+    cx.open("dl")
+    cx.attr("id", "list")
+    scui.slot(mut m, mut cx, .Basic(.List))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// One item of the list: a term, and a description if the item is even.
+fn entry(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.fragment(T_ITEM)
+    cx.open("dt")
+    cx.bind_text(.Basic(.Item))
+    cx.close()
+    scui.slot(mut m, mut cx, .Basic(.Even))
+    scui.end(mut m, mut cx)
+}
+
+fn even(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_EVEN)
+    cx.open("dd")
+    cx.text("even")
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn events(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_EVENTS)
+    cx.open("section")
+    cx.on("click", .Basic(.ClickSection))
+    cx.open("div")
+    cx.attr("id", "hover")
+    cx.on("mouseenter", .Basic(.Enter))
+    cx.open("a")
+    cx.attr("id", "link")
+    cx.attr("href", "#away")
+    cx.on("click", .Basic(.ClickLink))
+    cx.text("link")
+    cx.close()
+    button(mut cx, "stop", "stop", .ClickStop)
+    cx.close()
+    cx.open("input")
+    cx.attr("id", "keys")
+    cx.on("keydown", .Basic(.Key))
+    cx.close()
+    button(mut cx, "clear-log", "clear", .ClearLog)
+    output(mut cx, "log", .Log)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn timers(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_TIMERS)
+    cx.open("section")
+    button(mut cx, "start-timer", "start", .StartTimer)
+    button(mut cx, "stop-timer", "stop", .StopTimer)
+    scui.slot(mut m, mut cx, .Basic(.Running))
+    output(mut cx, "ticks", .Ticks)
+    output(mut cx, "late", .Late)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// Shown while the timer runs. The interval belongs to it, and stops with it.
+fn running(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    let _ = cx.set_interval(5.0, .Basic(.Tick))
+    cx.fragment(T_RUNNING)
+    cx.text("running")
+    scui.end(mut m, mut cx)
+}
+
+fn styles(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_STYLES)
+    cx.open("section")
+    button(mut cx, "style", "style", .Restyle)
+    cx.open("p")
+    cx.attr("id", "one-class")
+    cx.bind_class("odd", .Basic(.Odd))
+    cx.text("one class")
+    cx.close()
+    cx.open("svg")
+    cx.open("g")
+    cx.attr("id", "one-class-svg")
+    cx.bind_class("odd", .Basic(.Odd))
+    cx.close()
+    cx.close()
+    cx.open("p")
+    cx.attr("id", "styled")
+    cx.attr("class", "  one two  one ")
+    cx.attr("style", "color:red;margin:1px 2px")
+    cx.bind_class("odd", .Basic(.Odd))
+    cx.bind_style("width", .Basic(.Width))
+    cx.bind_style("--gap", .Basic(.Gap))
+    cx.bind_style("background-color", .Basic(.Background))
+    cx.text("styled")
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+// ---- what the views show ----------------------------------------------------------------
+
+pub fn basic_render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: BasicPart) {
+    match part {
+        .Digits => {
+            m.basic.digits.track(mut cx)
+            cx.put(m.basic.digits.value)
+        }
+        .Locked => {
+            let locked = m.basic.locked.read(mut cx)
+            cx.put_bool(locked)
+        }
+        .Choice => {
+            m.basic.choice.track(mut cx)
+            cx.put(m.basic.choice.value)
+        }
+        .Text => {
+            m.basic.text.track(mut cx)
+            cx.put(m.basic.text.value)
+        }
+        .Committed => {
+            m.basic.committed.track(mut cx)
+            cx.put(m.basic.committed.value)
+        }
+        .Field => {
+            let open = m.basic.open.read(mut cx)
+            if cx.same_bool(open) { return }
+            if open { field(mut m, mut cx) }
+        }
+        .FieldValue => cx.put("select me")
+        .Focused => {
+            let count = m.basic.focused.read(mut cx)
+            cx.put_u64(count)
+        }
+        .Blurs => {
+            let count = m.basic.blurs.read(mut cx)
+            cx.put_u64(count)
+        }
+        .Long => {
+            let which = m.basic.which.read(mut cx)
+            let text = std.text.repeat("aé🎉", which * 20_000)
+            m.basic.long.put(mut cx, move text)
+        }
+        .Sample => {
+            let which = m.basic.which.read(mut cx)
+            cx.put(SAMPLES[which])
+        }
+        .LongText => {
+            let id = m.basic.long.id
+            scui.watch(mut m, mut cx, id)
+            cx.put(m.basic.long.value)
+        }
+        .List => {
+            m.basic.items.track(mut cx)
+            for item in m.basic.items.value {
+                cx.key(item.to_u64())
+            }
+            scui.each(mut m, mut cx) { mut m, mut cx, _ => entry(mut m, mut cx) }
+        }
+        .Item => {
+            let row = cx.row()
+            cx.put_u64(m.basic.items.value[row].to_u64())
+        }
+        .Even => {
+            let row = cx.row()
+            let is_even = m.basic.items.value[row] % 2 == 0
+            if cx.same_bool(is_even) { return }
+            if is_even { even(mut m, mut cx) }
+        }
+        .Log => {
+            m.basic.log.track(mut cx)
+            cx.put(m.basic.log.value)
+        }
+        .Running => {
+            let on = m.basic.running.read(mut cx)
+            if cx.same_bool(on) { return }
+            if on { running(mut m, mut cx) }
+        }
+        .Ticks => {
+            let ticks = m.basic.ticks.read(mut cx)
+            cx.put_u64(ticks)
+        }
+        .Late => {
+            let late = m.basic.late.read(mut cx)
+            cx.put(if late { "yes" } else { "no" })
+        }
+        .Odd => {
+            let n = m.basic.n.read(mut cx)
+            cx.put_bool(n % 2 == 1)
+        }
+        .Width => {
+            let n = m.basic.n.read(mut cx)
+            cx.put("${n}PX")
+        }
+        .Gap => {
+            let n = m.basic.n.read(mut cx)
+            cx.put("${n}px")
+        }
+        // Removed again when there is no value.
+        .Background => {
+            let n = m.basic.n.read(mut cx)
+            if n % 2 == 0 {
+                cx.put("#FF0000")
+            } else {
+                cx.put_nothing()
+            }
+        }
+    }
+}

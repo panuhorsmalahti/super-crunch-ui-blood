@@ -1,0 +1,1147 @@
+// Checks for the JS bridge, promises, tasks and `scui.web`. Each one runs on
+// demand and reports either "ok" or what went wrong.
+//
+// A check that has to wait goes on in a later message: `Step(check, n)`
+// enters it again at step `n`. Everything a check starts or keeps belongs to
+// one task, which ends with the check.
+namespace testapp
+
+const T_CHECKS: u32 = 14
+
+const E_BOX: u32 = 1
+const E_WIDGET: u32 = 2
+
+const CHECKS: u64 = 19
+const NAMES: [str; 19] = ["values", "typed_arrays", "errors", "callbacks", "promises", "queue", "listeners", "http", "cancellation", "resources", "storage", "sockets", "files", "workers", "shared_memory", "page", "clipboard", "download", "service_worker"]
+
+const C_VALUES: u8 = 0
+const C_TYPED_ARRAYS: u8 = 1
+const C_ERRORS: u8 = 2
+const C_CALLBACKS: u8 = 3
+const C_PROMISES: u8 = 4
+const C_QUEUE: u8 = 5
+const C_LISTENERS: u8 = 6
+const C_HTTP: u8 = 7
+const C_CANCELLATION: u8 = 8
+const C_RESOURCES: u8 = 9
+const C_STORAGE: u8 = 10
+const C_SOCKETS: u8 = 11
+const C_FILES: u8 = 12
+const C_WORKERS: u8 = 13
+const C_SHARED_MEMORY: u8 = 14
+const C_PAGE: u8 = 15
+const C_CLIPBOARD: u8 = 16
+const C_DOWNLOAD: u8 = 17
+const C_SERVICE_WORKER: u8 = 18
+
+// What a worker is for: the number `scui.web.spawn` gets.
+const ENTRY_SQUARES: u32 = 1
+const ENTRY_ECHO: u32 = 2
+const ENTRY_COUNT: u32 = 3
+
+/// A request that the service worker answers a little later.
+pub struct Waiting {
+    pub deferred: scui.js.Deferred
+    pub name: str
+}
+
+@derive(std.Default)
+pub struct Checks {
+    pub result: scui.Signal<str>
+    /// Everything the running check has started.
+    pub task: scui.Task
+    /// Stands in for a view that comes and goes during a check.
+    pub part: scui.Task
+    // What a check keeps between its steps.
+    pub object: scui.js.Object
+    pub text: str
+    pub number: f64
+    pub size: f64
+    pub flag: bool
+    pub calls: u32
+    pub state: scui.Signal<u32>
+    pub seen: Vec<f64>
+    pub deferred: scui.js.Deferred
+    pub socket: scui.web.Socket
+    pub socket_events: Vec<scui.web.SocketEvent>
+    pub replies: Vec<str>
+    pub shared: scui.web.SharedBytes
+    // The rest of the section.
+    pub wide: scui.Signal<bool>
+    pub measured: scui.Signal<str>
+    pub observed: scui.Signal<str>
+    pub in_view: scui.Signal<bool>
+    pub dropped: scui.Signal<str>
+    pub router: scui.web.Router
+    // In a worker: what it is for, and how many messages it has had.
+    pub entry: u32
+    pub count: u32
+    // In the service worker.
+    pub waiting: Vec<Waiting>
+}
+
+@derive(Copy)
+pub enum CheckMsg {
+    Run(u8)
+    Step(u8, u8)
+    /// A promise that should have been fulfilled was rejected.
+    Failed(u8)
+    /// One that should have been rejected was fulfilled.
+    Wrong(u8)
+    Double
+    Nothing
+    Ping
+    Finished
+    Loaded(u32)
+    Widen
+    Started
+    Measure
+    Resized
+    Seen
+    Dropped
+    Moved
+    Clicked
+    // In a worker, and in the service worker.
+    FromPage
+    Fetch
+    Answer
+}
+
+@derive(Copy)
+pub enum CheckPart {
+    Result
+    BoxWidth
+    Measured
+    Observed
+    Seen
+    Dropped
+    Route
+}
+
+pub fn checks_init(mut cx: scui.Cx<Msg, Part>) -> Checks needs { scui.Sys } {
+    let c: Checks = std.Default.default<Checks>()
+    c.result = cx.signal("")
+    c.state = cx.signal(0)
+    c.wide = cx.signal(false)
+    c.measured = cx.signal("0")
+    c.observed = cx.signal("0")
+    c.in_view = cx.signal(false)
+    c.dropped = cx.signal("")
+    c.router = scui.web.router(mut cx, "", true, Msg.Check(CheckMsg.Moved), Msg.Check(CheckMsg.Clicked))
+    c
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+fn step_msg(check: u8, step: u8) -> Msg {
+    Msg.Check(CheckMsg.Step(check, step))
+}
+
+fn failed_msg(check: u8) -> Msg {
+    Msg.Check(CheckMsg.Failed(check))
+}
+
+fn wrong_msg(check: u8) -> Msg {
+    Msg.Check(CheckMsg.Wrong(check))
+}
+
+fn txt(s: str) -> scui.js.Value {
+    scui.js.Value.Text(s.clone())
+}
+
+fn num(x: f64) -> scui.js.Value {
+    scui.js.Value.Number(x)
+}
+
+fn same(what: str, left: str, right: str) fails { scui.js.Error } {
+    if left != right { fail scui.js.error("Mismatch", "${what}: \"${left}\" != \"${right}\"") }
+}
+
+fn truth(what: str, ok: bool) fails { scui.js.Error } {
+    if !ok { fail scui.js.error("Mismatch", what) }
+}
+
+fn js_class(mut cx: scui.Cx<Msg, Part>, name: str) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.get_leaf(mut cx, scui.js.global(), name)?.object()?
+}
+
+fn text_field(mut cx: scui.Cx<Msg, Part>, o: scui.js.Object, name: str) -> str needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.get_leaf(mut cx, o, name)?.text()?
+}
+
+fn number_field(mut cx: scui.Cx<Msg, Part>, o: scui.js.Object, name: str) -> f64 needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.get_leaf(mut cx, o, name)?.number()?
+}
+
+/// A number the way JS and Rust print it, as far as these checks need.
+fn plain(x: f64) -> str {
+    if x == x.to_u64().to_f64() { return "${x.to_u64()}" }
+    let out = ""
+    out.push_f64_ties_even(x, 3)
+    out
+}
+
+fn le32(bits: u32, mut out: Vec<u8>) {
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+    out.push(((bits >> 16) & 0xFF).to_u8())
+    out.push((bits >> 24).to_u8())
+}
+
+fn le64(x: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    le32((x & 0xFFFF_FFFF).to_u32(), mut out)
+    le32((x >> 32).to_u32(), mut out)
+    out
+}
+
+/// The name of what a call throws.
+fn thrown_by(mut m: Model, mut cx: scui.Cx<Msg, Part>, target: scui.js.Object, name: str, args: [scui.js.Value]) -> str needs { scui.Sys } {
+    try {
+        let _ = scui.js.call(mut m, mut cx, target, name, args)?
+        "nothing"
+    } catch {
+        e => e.name.clone()
+    }
+}
+
+// ---- the checks ---------------------------------------------------------------------------
+
+fn check_values(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    let object = scui.js.construct(mut m, mut cx, scui.js.global(), "Object", [])?
+    let odd = "é🎉"
+    odd.push(std.text.from_scalar(0xFEFF))
+    let huge: f64 = 1e300
+    let lowest: i64 = -9223372036854775807
+    let values: Vec<scui.js.Value> = [
+        scui.js.Value.Undefined,
+        scui.js.Value.Null,
+        scui.js.Value.Bool(true),
+        scui.js.Value.Bool(false),
+        scui.js.Value.Number(-1.5e300),
+        scui.js.Value.Number(huge * huge),
+        scui.js.Value.BigInt(lowest - 1),
+        scui.js.Value.BigInt(-1),
+        scui.js.Value.Text(""),
+        scui.js.Value.Text(std.text.repeat(odd, 10_000)),
+    ]
+    for value in values {
+        scui.js.set(mut m, mut cx, object, "x", value)?
+        let back = scui.js.get(mut m, mut cx, object, "x")?
+        truth("the round trip of value ${value.show().len()}", back.same(value))?
+    }
+    // Objects get a new handle each time, so compare those by identity in JS.
+    scui.js.set(mut m, mut cx, object, "x", scui.js.Value.Object(object))?
+    let itself = scui.js.get(mut m, mut cx, object, "x")?
+    let objects = js_class(mut cx, "Object")?
+    let identical = scui.js.call(mut m, mut cx, objects, "is", [itself, scui.js.Value.Object(object)])?.bool()?
+    truth("the same object", identical)?
+
+    let math = js_class(mut cx, "Math")?
+    let largest = scui.js.call_numbers(mut cx, math, "max", [1.0, 2.5, 7.0, -1.0])?.number()?
+    truth("Math.max", largest == 7.0)?
+    let json = js_class(mut cx, "JSON")?
+    let record = scui.js.Value.Record([
+        scui.js.field("a", num(1.0)),
+        scui.js.field("skip", scui.js.Value.Undefined),
+        scui.js.field("b", scui.js.Value.List([txt("x"), txt("y")])),
+    ])
+    let written = scui.js.call(mut m, mut cx, json, "stringify", [record])?.text()?
+    same("a record", written, "{\"a\":1,\"b\":[\"x\",\"y\"]}")?
+    let arrays = js_class(mut cx, "Array")?
+    let letters = scui.js.call(mut m, mut cx, arrays, "from", [txt("héy")])?.object()?
+    let second = scui.js.get_key(mut m, mut cx, letters, num(1.0))?.text()?
+    same("the second letter", second, "é")?
+    let joined = scui.js.call_leaf(mut cx, letters, "join", [txt("|")])?.text()?
+    same("the letters", joined, "h|é|y")?
+
+    scui.js.set_key(mut m, mut cx, object, txt("dynamic"), num(5.0))?
+    let dynamic = scui.js.get_key(mut m, mut cx, object, txt("dynamic"))?
+    truth("a key", dynamic.same(num(5.0)))?
+    truth("has the key", scui.js.has(mut cx, object, "dynamic"))?
+    scui.js.delete_key(mut m, mut cx, object, txt("dynamic"))?
+    truth("the key is gone", !scui.js.has(mut cx, object, "dynamic"))?
+    let date = scui.js.construct(mut m, mut cx, scui.js.global(), "Date", [num(0.0)])?
+    truth("a date", scui.js.is_a(mut cx, date, "Date"))?
+    true
+}
+
+fn check_typed_arrays(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    let floats: Vec<f32> = [1.5, -2.0, 3.25]
+    let expected: Vec<u8> = []
+    for f in floats {
+        le32(std.f32.to_bits(f), mut expected)
+    }
+    let objects = js_class(mut cx, "Object")?
+    let record = scui.js.Value.Record([scui.js.field("a", scui.js.Value.Floats(floats.clone()))])
+    let frozen = scui.js.call(mut m, mut cx, objects, "freeze", [record])?.object()?
+    let array = scui.js.get_leaf(mut cx, frozen, "a")?.object()?
+    truth("a Float32Array", scui.js.is_a(mut cx, array, "Float32Array"))?
+    let joined = scui.js.call_leaf(mut cx, array, "join", [txt(";")])?.text()?
+    same("its numbers", joined, "1.5;-2;3.25")?
+    let raw = scui.js.bytes(mut cx, array)?
+    truth("its bytes", raw == expected)?
+    let nine: Vec<u8> = []
+    le32(std.f32.to_bits(9.0), mut nine)
+    scui.js.write_bytes(array, 4, nine)
+    let changed = scui.js.call_leaf(mut cx, array, "at", [num(1.0)])?.number()?
+    truth("a write", changed == 9.0)?
+    // A view lets JS write straight into our memory.
+    let random: Vec<u8> = Vec.zeroed_u8(64)
+    let crypto = js_class(mut cx, "crypto")?
+    scui.js.begin(mut cx, false)
+    scui.js.arg_bytes(mut cx, random, true)
+    let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_CALL, crypto, "getRandomValues")?
+    let filled = false
+    for b in random {
+        if b != 0 { filled = true }
+    }
+    truth("random bytes", filled)?
+    true
+}
+
+fn check_errors(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    let missing = try {
+        let _ = scui.js.call(mut m, mut cx, scui.js.global(), "noSuchFunction", [])?
+        scui.js.error("None", "")
+    } catch {
+        e => e
+    }
+    same("no such function", missing.name, "TypeError")?
+    truth("the browser is there", !missing.is_unavailable())?
+    let json = js_class(mut cx, "JSON")?
+    same("bad JSON", thrown_by(mut m, mut cx, json, "parse", [txt("{")]), "SyntaxError")?
+    let wrong = try {
+        let _ = scui.js.call(mut m, mut cx, json, "stringify", [num(1.0)])?.number()?
+        "nothing"
+    } catch {
+        e => e.name.clone()
+    }
+    same("text taken for a number", wrong, "TypeError")?
+    true
+}
+
+fn check_callbacks(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        m.checks.calls = 0
+        m.checks.state.set(mut cx, 0)
+        // Runs while wasm is waiting for `map`, inside the current batch.
+        let double = scui.js.callback(mut cx, Msg.Check(CheckMsg.Double))
+        let arrays = js_class(mut cx, "Array")?
+        let list = scui.js.call_leaf(mut cx, arrays, "of", [num(1.0), num(2.0), num(3.0)])?.object()?
+        let mapped = scui.js.call(mut m, mut cx, list, "map", [scui.js.Value.Callback(double)])?.object()?
+        let joined = scui.js.call_leaf(mut cx, mapped, "join", [txt(",")])?.text()?
+        same("what map returned", joined, "<2>,<4>,<6>")?
+        truth("three calls", m.checks.calls == 3 && m.checks.state.value == 3)?
+
+        // After it is forgotten, the function is inert, even if its id is reused.
+        let holder = scui.js.construct_leaf(mut cx, scui.js.global(), "Object", [])?
+        scui.js.set_leaf(mut cx, holder, "f", scui.js.Value.Callback(double))?
+        scui.js.keep(mut cx, holder)
+        m.checks.object = holder
+        scui.js.forget(mut cx, double)
+        let _ = cx.set_timeout(1.0, step_msg(C_CALLBACKS, 1))
+        return false
+    }
+    let _ = scui.js.callback(mut cx, Msg.Check(CheckMsg.Nothing))
+    let holder = m.checks.object
+    let answer = scui.js.call(mut m, mut cx, holder, "f", [num(1.0)])?
+    truth("an inert function", answer is .Undefined)?
+    truth("still three calls", m.checks.calls == 3)?
+    true
+}
+
+fn check_promises(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    let promises = js_class(mut cx, "Promise")?
+    if step == 0 {
+        scui.js.call_then_leaf(mut cx, promises, "resolve", [txt("yes")], step_msg(C_PROMISES, 1), failed_msg(C_PROMISES))?
+        return false
+    }
+    if step == 1 {
+        same("a fulfilled promise", scui.web.text(cx)?, "yes")?
+        let errors = js_class(mut cx, "Error")?
+        let reason = scui.js.apply(mut m, mut cx, errors, [txt("no")])?
+        scui.js.call_then_leaf(mut cx, promises, "reject", [reason], wrong_msg(C_PROMISES), step_msg(C_PROMISES, 2))?
+        return false
+    }
+    if step == 2 {
+        let rejected = scui.js.caught(mut cx)
+        same("a rejected promise", rejected.text(), "Error: no")?
+        // The other direction: a promise of ours, settled a little later.
+        let ours = scui.js.deferred(mut cx)?
+        m.checks.deferred = ours
+        let _ = cx.set_timeout(1.0, step_msg(C_PROMISES, 3))
+        scui.js.wait(mut cx, scui.js.Value.Object(ours.promise), step_msg(C_PROMISES, 4), failed_msg(C_PROMISES))?
+        return false
+    }
+    if step == 3 {
+        let ours = m.checks.deferred
+        scui.js.resolve(mut cx, ours, num(42.0))
+        return false
+    }
+    if step == 4 {
+        truth("our promise", scui.js.argument(cx, 0).same(num(42.0)))?
+        let failing = scui.js.deferred(mut cx)?
+        scui.js.wait(mut cx, scui.js.Value.Object(failing.promise), wrong_msg(C_PROMISES), step_msg(C_PROMISES, 5))?
+        scui.js.reject(mut cx, failing, scui.js.error("Error", "broken"))
+        return false
+    }
+    if step == 5 {
+        let broken = scui.js.caught(mut cx)
+        same("our rejection", broken.message, "broken")?
+        m.checks.number = scui.Sys.now()
+        let _ = cx.set_timeout(20.0, step_msg(C_PROMISES, 6))
+        return false
+    }
+    if step == 6 {
+        let _ = cx.frames(step_msg(C_PROMISES, 7))
+        return false
+    }
+    truth("time has passed", scui.Sys.now() - m.checks.number >= 19.0)?
+    true
+}
+
+fn queue_calls(mut m: Model, mut cx: scui.Cx<Msg, Part>, log: scui.js.Object) needs { scui.Sys } fails { scui.js.Error } {
+    let bytes: Vec<u8> = [1, 2, 3, 4, 5]
+    scui.js.run(mut m, mut cx, log, "push", [txt("é🎉"), num(1.0), scui.js.Value.Bytes(move bytes), txt("last")])?
+    // Let go of before the queue runs; it still has to work.
+    let arrays = js_class(mut cx, "Array")?
+    let temporary = scui.js.call_leaf(mut cx, arrays, "of", [txt("temporary")])?.object()?
+    scui.js.run_leaf(mut cx, temporary, "push", [txt("x")])?
+    scui.js.run_leaf(mut cx, log, "push", [scui.js.Value.Object(temporary)])?
+    scui.js.set_leaf(mut cx, log, "extra", txt("text"))?
+}
+
+/// Queued calls run in order with the DOM changes around them.
+fn check_queue(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let document = js_class(mut cx, "document")?
+        let arrays = js_class(mut cx, "Array")?
+        let log = scui.js.call_leaf(mut cx, arrays, "of", [])?.object()?
+        let element = scui.js.call_leaf(mut cx, document, "querySelector", [txt("#queue-target")])?.object()?
+        m.checks.text = text_field(mut cx, element, "textContent")?
+        cx.queueing = true
+        let outcome = try {
+            queue_calls(mut m, mut cx, log)?
+            ""
+        } catch {
+            e => e.text()
+        }
+        cx.queueing = false
+        same("queueing", outcome, "")?
+        truth("nothing has run yet", number_field(mut cx, log, "length")? == 0.0)?
+        scui.js.keep(mut cx, log)
+        m.checks.object = log
+        let _ = cx.set_timeout(0.0, step_msg(C_QUEUE, 1))
+        return false
+    }
+    let log = m.checks.object
+    truth("all of them ran", number_field(mut cx, log, "length")? == 5.0)?
+    let json = js_class(mut cx, "JSON")?
+    let written = scui.js.call_leaf(mut cx, json, "stringify", [scui.js.Value.Object(log)])?.text()?
+    same("in order", written, "[\"é🎉\",1,{\"0\":1,\"1\":2,\"2\":3,\"3\":4,\"4\":5},\"last\",[\"temporary\",\"x\"]]")?
+    same("a queued property", text_field(mut cx, log, "extra")?, "text")?
+    same("the element", m.checks.text, "target")?
+    true
+}
+
+fn fire_ping(mut m: Model, mut cx: scui.Cx<Msg, Part>, target: scui.js.Object, detail: f64) needs { scui.Sys } fails { scui.js.Error } {
+    let options = scui.js.Value.Record([scui.js.field("detail", num(detail))])
+    let event = scui.js.construct_leaf(mut cx, scui.js.global(), "CustomEvent", [txt("ping"), options])?
+    // The listener runs before this returns.
+    let _ = scui.js.call(mut m, mut cx, target, "dispatchEvent", [scui.js.Value.Object(event)])?
+}
+
+fn check_listeners(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let target = scui.js.construct_leaf(mut cx, scui.js.global(), "EventTarget", [])?
+        m.checks.seen.clear()
+        let saved = m.checks.part.begin(mut cx)
+        scui.js.listen(mut cx, target, "ping", Msg.Check(CheckMsg.Ping))
+        m.checks.part.end(mut cx, saved)
+        fire_ping(mut m, mut cx, target, 1.0)?
+        m.checks.part.cancel(mut cx)
+        scui.js.keep(mut cx, target)
+        m.checks.object = target
+        let _ = cx.set_timeout(0.0, step_msg(C_LISTENERS, 1))
+        return false
+    }
+    let target = m.checks.object
+    fire_ping(mut m, mut cx, target, 2.0)?
+    truth("heard the first only", m.checks.seen.len() == 1 && m.checks.seen[0] == 1.0)?
+    true
+}
+
+fn check_http(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let r = scui.web.fetch("/echo")
+        r.method = "POST"
+        r.header("x-test", "\\u{e9}")
+        r.json("[1,2]")
+        r.send(mut cx, step_msg(C_HTTP, 1), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 1 {
+        let response = scui.web.response(cx)?
+        truth("200", response.status(mut cx) == 200 && response.ok(mut cx))?
+        let kind = response.header(mut cx, "content-type") ?? "none"
+        same("the content type", kind, "application/json")?
+        response.json(mut cx, step_msg(C_HTTP, 2), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 2 {
+        let echo = scui.js.argument(cx, 0).object()?
+        same("the method", text_field(mut cx, echo, "method")?, "POST")?
+        same("the body", text_field(mut cx, echo, "body")?, "[1,2]")?
+        same("the header", text_field(mut cx, echo, "header")?, "\\u{e9}")?
+        let r = scui.web.fetch("/echo")
+        r.method = "PUT"
+        r.body = scui.web.Body.Bytes([0xF0, 0x9F, 0x8E, 0x89])
+        r.send(mut cx, step_msg(C_HTTP, 3), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 3 {
+        let response = scui.web.response(cx)?
+        response.text(mut cx, step_msg(C_HTTP, 4), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 4 {
+        // Parsed here this time.
+        let json = js_class(mut cx, "JSON")?
+        let echo = scui.js.call_leaf(mut cx, json, "parse", [scui.js.argument(cx, 0)])?.object()?
+        same("bytes as the body", text_field(mut cx, echo, "body")?, "🎉")?
+        scui.web.fetch("/missing").send(mut cx, step_msg(C_HTTP, 5), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 5 {
+        let response = scui.web.response(cx)?
+        truth("404", response.status(mut cx) == 404 && !response.ok(mut cx))?
+        scui.web.fetch("/slow").send(mut cx, step_msg(C_HTTP, 6), failed_msg(C_HTTP))?
+        return false
+    }
+    if step == 6 {
+        let response = scui.web.response(cx)?
+        let reader = response.reader(mut cx)?
+        scui.js.keep(mut cx, reader)
+        m.checks.object = reader
+        m.checks.number = 0.0
+        m.checks.size = 0.0
+        scui.web.read(mut cx, reader, step_msg(C_HTTP, 7), failed_msg(C_HTTP))?
+        return false
+    }
+    let piece = scui.web.chunk(mut cx)?
+    if piece is .Some(bytes) {
+        m.checks.number += 1.0
+        m.checks.size += bytes.len().to_f64()
+        let reader = m.checks.object
+        scui.web.read(mut cx, reader, step_msg(C_HTTP, 7), failed_msg(C_HTTP))?
+        return false
+    }
+    truth("a body in parts", m.checks.number > 1.0 && m.checks.size == 6.0)?
+    true
+}
+
+/// Removing a view drops its tasks, which aborts their requests.
+fn check_cancellation(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        m.checks.flag = false
+        let saved = m.checks.part.begin(mut cx)
+        let started = try {
+            scui.web.fetch("/never").send(mut cx, Msg.Check(CheckMsg.Finished), Msg.Check(CheckMsg.Finished))?
+            ""
+        } catch {
+            e => e.text()
+        }
+        m.checks.part.end(mut cx, saved)
+        same("the request", started, "")?
+        let _ = cx.set_timeout(30.0, step_msg(C_CANCELLATION, 1))
+        return false
+    }
+    if step == 1 {
+        m.checks.part.cancel(mut cx)
+        let _ = cx.set_timeout(30.0, step_msg(C_CANCELLATION, 2))
+        return false
+    }
+    if step == 2 {
+        truth("neither message arrived", !m.checks.flag)?
+        scui.web.fetch("/aborted").send(mut cx, step_msg(C_CANCELLATION, 3), failed_msg(C_CANCELLATION))?
+        return false
+    }
+    if step == 3 {
+        let response = scui.web.response(cx)?
+        response.text(mut cx, step_msg(C_CANCELLATION, 4), failed_msg(C_CANCELLATION))?
+        return false
+    }
+    same("requests the server saw end", scui.web.text(cx)?, "1")?
+    true
+}
+
+/// Loading again drops the load in progress. The first answer would arrive last.
+fn load_resource(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: u32) {
+    let saved = m.checks.part.begin(mut cx)
+    let _ = cx.set_timeout(if id == 1 { 60.0 } else { 5.0 }, Msg.Check(CheckMsg.Loaded(id * 10)))
+    m.checks.part.end(mut cx, saved)
+    m.checks.flag = true
+}
+
+fn check_resources(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        m.checks.number = 0.0
+        load_resource(mut m, mut cx, 1)
+        truth("loading", m.checks.flag)?
+        let _ = cx.set_timeout(5.0, step_msg(C_RESOURCES, 1))
+        return false
+    }
+    if step == 1 {
+        load_resource(mut m, mut cx, 2)
+        let _ = cx.set_timeout(100.0, step_msg(C_RESOURCES, 2))
+        return false
+    }
+    truth("the answer to the last question", !m.checks.flag && m.checks.number == 20.0)?
+    true
+}
+
+fn check_storage(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    let local = scui.web.Store.Local
+    if step == 0 {
+        local.set(mut cx, "k", "vä")?
+        let read = local.get(mut cx, "k") ?? "nothing"
+        same("what was stored", read, "vä")?
+        let listed = false
+        for key in local.keys(mut cx) {
+            if key == "k" { listed = true }
+        }
+        truth("its key", listed)?
+        local.remove(mut cx, "k")
+        truth("removed", local.get(mut cx, "k").is_none())?
+        let saved = scui.web.stored(mut cx, "saved", "default", Msg.Check(CheckMsg.Nothing))
+        same("the default", saved.value.value, "default")?
+        saved.set(mut cx, "changed")
+        saved.forget(mut cx)
+        let _ = cx.set_timeout(0.0, step_msg(C_STORAGE, 1))
+        return false
+    }
+    let read = local.get(mut cx, "saved") ?? "nothing"
+    same("saved", read, "changed")?
+    let again = scui.web.stored(mut cx, "saved", "default", Msg.Check(CheckMsg.Nothing))
+    same("read again", again.value.value, "changed")?
+    again.forget(mut cx)
+    local.remove(mut cx, "saved")
+    true
+}
+
+fn check_sockets(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        m.checks.socket_events.clear()
+        let location = js_class(mut cx, "location")?
+        let host = text_field(mut cx, location, "host")?
+        m.checks.socket = scui.web.connect(mut cx, "ws://${host}/socket", step_msg(C_SOCKETS, 1))?
+        return false
+    }
+    let event = scui.web.socket_event(mut cx)?
+    m.checks.socket_events.push(move event)
+    let socket = m.checks.socket
+    let count = m.checks.socket_events.len()
+    if count == 1 {
+        socket.send(mut cx, "hello é")?
+        let bytes: Vec<u8> = [1, 2, 255]
+        socket.send_bytes(mut cx, bytes)?
+    }
+    if count == 3 { socket.close(mut cx) }
+    if count < 4 { return false }
+    truth("open first", m.checks.socket_events[0] == scui.web.SocketEvent.Open)?
+    truth("text comes back", m.checks.socket_events[1] == scui.web.SocketEvent.Text("hello é"))?
+    truth("bytes come back", m.checks.socket_events[2] == scui.web.SocketEvent.Binary([1, 2, 255]))?
+    truth("closed last", m.checks.socket_events[3] is .Closed(_))?
+    true
+}
+
+fn check_files(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let file = scui.web.file(mut cx, "a.txt", "text/plain", "sisältö")?
+        scui.js.keep(mut cx, file.object)
+        m.checks.object = file.object
+        same("its name", file.name(mut cx), "a.txt")?
+        truth("its size", file.size(mut cx) == 9)?
+        same("its type", file.mime(mut cx), "text/plain")?
+        file.text(mut cx, step_msg(C_FILES, 1), failed_msg(C_FILES))?
+        return false
+    }
+    let file = scui.web.File { object: m.checks.object }
+    if step == 1 {
+        same("its text", scui.web.text(cx)?, "sisältö")?
+        let start = file.slice(mut cx, 0, 3)?
+        start.bytes(mut cx, step_msg(C_FILES, 2), failed_msg(C_FILES))?
+        return false
+    }
+    if step == 2 {
+        let bytes = scui.web.bytes(mut cx)?
+        same("a slice", std.text.from_utf8_lossy(bytes), "sis")?
+        let url = file.url(mut cx)?
+        scui.web.fetch(url).send(mut cx, step_msg(C_FILES, 3), failed_msg(C_FILES))?
+        m.checks.text = url
+        return false
+    }
+    if step == 3 {
+        let response = scui.web.response(cx)?
+        response.text(mut cx, step_msg(C_FILES, 4), failed_msg(C_FILES))?
+        return false
+    }
+    if step == 4 {
+        same("read through its URL", scui.web.text(cx)?, "sisältö")?
+        scui.web.revoke(mut cx, m.checks.text)
+        scui.web.fetch(m.checks.text).send(mut cx, wrong_msg(C_FILES), step_msg(C_FILES, 5))?
+        return false
+    }
+    // The URL no longer leads anywhere.
+    true
+}
+
+fn check_workers(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let input: Vec<u8> = [3, 4, 200]
+        scui.web.run_in_worker(mut cx, ENTRY_SQUARES, input, step_msg(C_WORKERS, 1), failed_msg(C_WORKERS))?
+        return false
+    }
+    if step == 1 {
+        let output = scui.web.message_bytes(mut cx)?
+        truth("the sum of squares", output == le64(40025))?
+        m.checks.replies.clear()
+        let worker = scui.web.spawn(mut cx, ENTRY_ECHO)?
+        worker.on_message(mut cx, step_msg(C_WORKERS, 2))
+        // Sent before the worker has started, so they have to wait.
+        worker.send(mut cx, txt("a"))?
+        worker.send(mut cx, txt("b"))?
+        return false
+    }
+    let reply = scui.web.message(mut cx)?.text()?
+    m.checks.replies.push(move reply)
+    if m.checks.replies.len() < 2 { return false }
+    same("the first reply", m.checks.replies[0], "a 1 worker")?
+    same("the second reply", m.checks.replies[1], "b 2 worker")?
+    true
+}
+
+fn check_shared_memory(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        let shared = scui.web.shared(mut cx, 64)?
+        scui.js.keep(mut cx, shared.buffer)
+        scui.js.keep(mut cx, shared.words)
+        m.checks.shared = shared
+        let floats: Vec<f32> = [1.5, 2.5]
+        shared.write_f32s(32, floats)
+        let back = shared.read_f32s(32, 2)
+        truth("numbers in shared memory", back == floats)?
+        m.checks.calls = 0
+        for _ in 0..3 {
+            let worker = scui.web.spawn(mut cx, ENTRY_COUNT)?
+            worker.on_message(mut cx, step_msg(C_SHARED_MEMORY, 2))
+            worker.send(mut cx, scui.js.Value.Object(shared.buffer))?
+        }
+        let _ = cx.set_timeout(50.0, step_msg(C_SHARED_MEMORY, 1))
+        return false
+    }
+    let shared = m.checks.shared
+    if step == 1 {
+        shared.store(mut cx, 1, 1)?
+        let _ = shared.notify(mut cx, 1, 3)?
+        return false
+    }
+    m.checks.calls += 1
+    if m.checks.calls < 3 { return false }
+    truth("every addition counted", shared.load(mut cx, 0)? == 3000)?
+    true
+}
+
+fn check_page(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    scui.web.set_title(mut cx, "from wasm")
+    let document = js_class(mut cx, "document")?
+    same("the title", text_field(mut cx, document, "title")?, "from wasm")?
+    truth("a query that matches", scui.web.media_query(mut cx, "(min-width: 1px)", Msg.Check(CheckMsg.Nothing)))?
+    truth("one that does not", !scui.web.media_query(mut cx, "(max-width: 1px)", Msg.Check(CheckMsg.Nothing)))?
+    truth("in the foreground", scui.web.page_visible(mut cx))?
+    let size = scui.web.viewport_size(mut cx)
+    let width = number_field(mut cx, scui.js.global(), "innerWidth")?
+    let height = number_field(mut cx, scui.js.global(), "innerHeight")?
+    truth("the viewport", size.width == width && size.height == height)?
+    true
+}
+
+/// Browsers only allow it with a permission or a click, so it has its own test.
+fn check_clipboard(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        scui.web.clipboard_write(mut cx, "copied 📋", step_msg(C_CLIPBOARD, 1), failed_msg(C_CLIPBOARD))?
+        return false
+    }
+    if step == 1 {
+        scui.web.clipboard_read(mut cx, step_msg(C_CLIPBOARD, 2), failed_msg(C_CLIPBOARD))?
+        return false
+    }
+    same("the clipboard", scui.web.text(cx)?, "copied 📋")?
+    true
+}
+
+/// Only in the offline build, which has the script.
+fn check_service_worker(mut m: Model, mut cx: scui.Cx<Msg, Part>, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    if step == 0 {
+        scui.web.register_service_worker(mut cx, "./sw.js", "./", true, step_msg(C_SERVICE_WORKER, 2), step_msg(C_SERVICE_WORKER, 1))?
+        return false
+    }
+    if step == 1 {
+        // Some browsers only take classic scripts.
+        scui.web.register_service_worker(mut cx, "./sw.js", "./", false, step_msg(C_SERVICE_WORKER, 2), failed_msg(C_SERVICE_WORKER))?
+        return false
+    }
+    if step == 2 {
+        let registration = scui.js.argument(cx, 0).object()?
+        truth("a registration", scui.js.is_a(mut cx, registration, "ServiceWorkerRegistration"))?
+        let navigator = js_class(mut cx, "navigator")?
+        let container = scui.js.get_leaf(mut cx, navigator, "serviceWorker")?.object()?
+        let ready = scui.js.get_leaf(mut cx, container, "ready")?
+        scui.js.wait(mut cx, ready, step_msg(C_SERVICE_WORKER, 3), failed_msg(C_SERVICE_WORKER))?
+        return false
+    }
+    true
+}
+
+fn run_step(mut m: Model, mut cx: scui.Cx<Msg, Part>, check: u8, step: u8) -> bool needs { scui.Sys } fails { scui.js.Error } {
+    match check {
+        C_VALUES => check_values(mut m, mut cx)?
+        C_TYPED_ARRAYS => check_typed_arrays(mut m, mut cx)?
+        C_ERRORS => check_errors(mut m, mut cx)?
+        C_CALLBACKS => check_callbacks(mut m, mut cx, step)?
+        C_PROMISES => check_promises(mut m, mut cx, step)?
+        C_QUEUE => check_queue(mut m, mut cx, step)?
+        C_LISTENERS => check_listeners(mut m, mut cx, step)?
+        C_HTTP => check_http(mut m, mut cx, step)?
+        C_CANCELLATION => check_cancellation(mut m, mut cx, step)?
+        C_RESOURCES => check_resources(mut m, mut cx, step)?
+        C_STORAGE => check_storage(mut m, mut cx, step)?
+        C_SOCKETS => check_sockets(mut m, mut cx, step)?
+        C_FILES => check_files(mut m, mut cx, step)?
+        C_WORKERS => check_workers(mut m, mut cx, step)?
+        C_SHARED_MEMORY => check_shared_memory(mut m, mut cx, step)?
+        C_PAGE => check_page(mut m, mut cx)?
+        C_CLIPBOARD => check_clipboard(mut m, mut cx, step)?
+        C_DOWNLOAD => {
+            scui.web.download(mut cx, "report.txt", "text/plain", "contents")?
+            true
+        }
+        C_SERVICE_WORKER => check_service_worker(mut m, mut cx, step)?
+        _ => true
+    }
+}
+
+/// The check is over: say how it went, and drop whatever it still has.
+fn finish_check(mut m: Model, mut cx: scui.Cx<Msg, Part>, check: u8, outcome: str) {
+    if outcome.len() == 0 { return }
+    m.checks.result.set(mut cx, "${NAMES[check]}: ${outcome}")
+    m.checks.part.cancel(mut cx)
+    m.checks.task.cancel(mut cx)
+}
+
+fn advance(mut m: Model, mut cx: scui.Cx<Msg, Part>, check: u8, step: u8) needs { scui.Sys } {
+    let outcome = try {
+        if run_step(mut m, mut cx, check, step)? { "ok" } else { "" }
+    } catch {
+        e => e.text()
+    }
+    finish_check(mut m, mut cx, check, outcome)
+}
+
+// ---- the rest of the section ----------------------------------------------------------------
+
+/// Measured after every change, in time for the same frame.
+fn measure_box(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let width = try {
+        let element = scui.js.element(mut cx, E_BOX)?
+        number_field(mut cx, element, "offsetWidth")?
+    } catch {
+        scui.js.Error { .. } => -1.0
+    }
+    m.checks.measured.set(mut cx, if width < 0.0 { "-1" } else { plain(width) })
+}
+
+/// The elements exist: watch one, and hand the other to code that is not ours.
+fn started(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    scui.web.observe_size(mut cx, E_BOX, Msg.Check(CheckMsg.Resized))?
+    scui.web.observe_visible(mut cx, E_BOX, Msg.Check(CheckMsg.Seen))?
+    let widget = scui.js.element(mut cx, E_WIDGET)?
+    scui.js.listen(mut cx, widget, "drop", Msg.Check(CheckMsg.Dropped))
+    // Stands in for a third-party widget.
+    scui.js.set_leaf(mut cx, widget, "innerHTML", txt("<b>not ours</b>"))?
+}
+
+fn dropped(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let .Object(event) = scui.js.argument(cx, 0) else { return }
+    let names = "["
+    for file in scui.web.dropped_files(mut cx, event) {
+        if names.len() > 1 { names.push(", ") }
+        names.push("\"${file.name(mut cx)}\"")
+    }
+    names.push("]")
+    m.checks.dropped.set(mut cx, move names)
+}
+
+fn route_text(path: str) -> str {
+    let found = scui.web.matches("/users/:id", path)
+    let .Some(params) = found else { return "other ${path}" }
+    let id = params.get("id") ?? ""
+    let tab = match scui.web.query_of(path, "tab") {
+        .Some(t) => "Some(\"${t}\")"
+        .None => "None"
+    }
+    "user ${id} ${tab}"
+}
+
+// ---- workers --------------------------------------------------------------------------------
+
+/// What `ww_worker` starts with: a worker listens, and remembers what it is for.
+pub fn worker(mut cx: scui.Cx<Msg, Part>, entry: u32) -> Model needs { scui.Sys } {
+    let m: Model = std.Default.default<Model>()
+    m.checks.entry = entry
+    scui.web.on_message(mut cx, Msg.Check(CheckMsg.FromPage))
+    m
+}
+
+/// A message from the page, in a worker.
+fn from_page(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    if m.checks.entry == ENTRY_SQUARES {
+        let input = scui.web.message_bytes(mut cx)?
+        let sum: u64 = 0
+        for b in input {
+            sum += b.to_u64() * b.to_u64()
+        }
+        scui.web.post_bytes(mut cx, le64(sum))?
+        return
+    }
+    if m.checks.entry == ENTRY_ECHO {
+        // Echoes, with proof that it runs in a worker.
+        let text = scui.web.message(mut cx)?.text()?
+        m.checks.count += 1
+        let place = if scui.web.in_worker(mut cx) { "worker" } else { "page" }
+        scui.web.post(mut cx, txt("${text} ${m.checks.count} ${place}"))?
+        return
+    }
+    // Adds 1 to a shared counter a thousand times, then reports.
+    let buffer = scui.web.message(mut cx)?.object()?
+    let shared = scui.web.shared_from(mut cx, buffer)?
+    // Until everyone is ready.
+    shared.wait(mut cx, 1, 0)?
+    for _ in 0..1000 {
+        let _ = shared.add(mut cx, 0, 1)?
+    }
+    scui.web.post(mut cx, scui.js.Value.Bool(true))?
+}
+
+fn rest_of(text: [u8], from: u64) -> str {
+    std.text.from_utf8_lossy(text[from..text.len()])
+}
+
+/// What `ww_service_worker` starts with.
+pub fn service_worker(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    scui.web.on_fetch(mut cx, Msg.Check(CheckMsg.Fetch))
+    std.Default.default<Model>()
+}
+
+/// Answers one address itself, a little later. Everything else is up to the cache.
+fn fetched(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let request = scui.js.argument(cx, 0).object()?
+    let url = text_field(mut cx, request, "url")?
+    let marker = "/from-wasm/"
+    let at = try {
+        std.text.find(url, marker)?
+    } catch {
+        NotFound => return
+    }
+    let name = rest_of(url, at + marker.len())
+    let answer = scui.js.deferred(mut cx)?
+    m.checks.waiting.push(Waiting { deferred: answer, name })
+    let _ = cx.set_timeout(1.0, Msg.Check(CheckMsg.Answer))
+    scui.js.reply(mut cx, scui.js.Value.Object(answer.promise))
+}
+
+fn answer(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let .Some(waiting) = m.checks.waiting.try_pop() else { return }
+    let response = try {
+        scui.js.Value.Object(scui.js.construct_leaf(mut cx, scui.js.global(), "Response", [txt("hello ${waiting.name}")])?)
+    } catch {
+        scui.js.Error { .. } => scui.js.Value.Undefined
+    }
+    scui.js.resolve(mut cx, waiting.deferred, response)
+}
+
+// ---- update, view, render -------------------------------------------------------------------
+
+pub fn checks_update(mut m: Model, mut cx: scui.Cx<Msg, Part>, msg: CheckMsg) needs { scui.Sys } {
+    match msg {
+        .Run(check) => {
+            m.checks.result.set(mut cx, "${NAMES[check]}...")
+            let saved = m.checks.task.begin(mut cx)
+            advance(mut m, mut cx, check, 0)
+            m.checks.task.end(mut cx, saved)
+        }
+        .Step(check, step) => advance(mut m, mut cx, check, step)
+        .Failed(check) => {
+            let e = scui.js.caught(mut cx)
+            finish_check(mut m, mut cx, check, e.text())
+        }
+        .Wrong(check) => finish_check(mut m, mut cx, check, "what should have failed did not")
+        .Double => {
+            m.checks.calls += 1
+            let next = m.checks.state.value + 1
+            m.checks.state.set(mut cx, next)
+            let n = scui.js.argument(cx, 0).number() ?? 0.0
+            scui.js.reply(mut cx, txt("<${plain(n * 2.0)}>"))
+        }
+        .Nothing => {}
+        .Ping => {
+            let detail = try {
+                let event = scui.js.argument(cx, 0).object()?
+                number_field(mut cx, event, "detail")?
+            } catch {
+                scui.js.Error { .. } => -1.0
+            }
+            m.checks.seen.push(detail)
+        }
+        .Finished => m.checks.flag = true
+        .Loaded(value) => {
+            m.checks.number = value.to_f64()
+            m.checks.flag = false
+        }
+        .Widen => {
+            let wide = m.checks.wide.value
+            m.checks.wide.set(mut cx, !wide)
+            cx.after_update(Msg.Check(CheckMsg.Measure))
+        }
+        .Started => {
+            measure_box(mut m, mut cx)
+            try {
+                started(mut m, mut cx)?
+            } catch {
+                e => {
+                    if !e.is_unavailable() { scui.log_error("checks: ${e.text()}") }
+                }
+            }
+        }
+        .Measure => measure_box(mut m, mut cx)
+        .Resized => {
+            let size = scui.web.observed_size(mut cx)
+            m.checks.observed.set(mut cx, plain(size.width))
+        }
+        .Seen => {
+            let visible = scui.web.observed_visible(mut cx)
+            m.checks.in_view.set(mut cx, visible)
+        }
+        .Dropped => dropped(mut m, mut cx)
+        .Moved => m.checks.router.moved(mut cx)
+        .Clicked => m.checks.router.clicked(mut cx)
+        .FromPage => {
+            try {
+                from_page(mut m, mut cx)?
+            } catch {
+                e => scui.log_error("worker: ${e.text()}")
+            }
+        }
+        .Fetch => {
+            try {
+                fetched(mut m, mut cx)?
+            } catch {
+                e => scui.log_error("service worker: ${e.text()}")
+            }
+        }
+        .Answer => answer(mut m, mut cx)
+    }
+}
+
+fn check_output(mut cx: scui.Cx<Msg, Part>, id: str, part: CheckPart) {
+    cx.open("output")
+    cx.attr("id", id)
+    cx.bind_text(Part.Check(part))
+    cx.close()
+}
+
+pub fn checks(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    // The elements exist once this batch is in the document.
+    cx.after_update(Msg.Check(CheckMsg.Started))
+    let href = m.checks.router.href("/users/7?tab=a%20b")
+
+    cx.view(T_CHECKS)
+    cx.open("section")
+    let i: u64 = 0
+    while i < CHECKS {
+        cx.open("button")
+        cx.attr("data-check", NAMES[i])
+        cx.on("click", Msg.Check(CheckMsg.Run(i.to_u8())))
+        cx.text(NAMES[i])
+        cx.close()
+        i += 1
+    }
+    check_output(mut cx, "check", .Result)
+    cx.open("p")
+    cx.attr("id", "queue-target")
+    cx.text("target")
+    cx.close()
+    cx.open("button")
+    cx.attr("id", "widen")
+    cx.on("click", Msg.Check(CheckMsg.Widen))
+    cx.text("widen")
+    cx.close()
+    cx.open("div")
+    cx.attr("id", "box")
+    cx.mark(E_BOX)
+    cx.bind_style("width", Part.Check(CheckPart.BoxWidth))
+    cx.close()
+    check_output(mut cx, "measured", .Measured)
+    check_output(mut cx, "observed", .Observed)
+    check_output(mut cx, "seen", .Seen)
+    check_output(mut cx, "dropped", .Dropped)
+    cx.open("div")
+    cx.attr("id", "widget")
+    cx.mark(E_WIDGET)
+    cx.opaque()
+    cx.close()
+    cx.open("nav")
+    cx.open("a")
+    cx.attr("id", "to-user")
+    cx.attr("href", href)
+    cx.text("user")
+    cx.close()
+    cx.close()
+    check_output(mut cx, "route", .Route)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+pub fn checks_render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: CheckPart) {
+    match part {
+        .Result => {
+            m.checks.result.track(mut cx)
+            cx.put(m.checks.result.value)
+        }
+        .BoxWidth => {
+            let wide = m.checks.wide.read(mut cx)
+            cx.put(if wide { "200px" } else { "100px" })
+        }
+        .Measured => {
+            m.checks.measured.track(mut cx)
+            cx.put(m.checks.measured.value)
+        }
+        .Observed => {
+            m.checks.observed.track(mut cx)
+            cx.put(m.checks.observed.value)
+        }
+        .Seen => {
+            let seen = m.checks.in_view.read(mut cx)
+            cx.put(if seen { "in view" } else { "out of view" })
+        }
+        .Dropped => {
+            m.checks.dropped.track(mut cx)
+            cx.put(m.checks.dropped.value)
+        }
+        .Route => {
+            m.checks.router.path.track(mut cx)
+            cx.put(route_text(m.checks.router.path.value))
+        }
+    }
+}

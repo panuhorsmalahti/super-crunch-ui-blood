@@ -1,0 +1,8 @@
+/// What the browser tests drive.
+Package {
+    name: "testapp"
+    version: "0.1.0"
+    entry: "testapp.ww_start"
+    deps: [Dep { name: "scui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["ww_*"] }
+}

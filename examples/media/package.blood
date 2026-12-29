@@ -1,0 +1,8 @@
+/// Graphics, sound and video from wasm, through the JS bridge.
+Package {
+    name: "media"
+    version: "0.1.0"
+    entry: "media.ww_start"
+    deps: [Dep { name: "scui", allow_ffi: true }, Dep { name: "scui_api", allow_ffi: true }]
+    ffi: Ffi { symbols: ["ww_*"] }
+}

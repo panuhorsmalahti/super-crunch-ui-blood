@@ -1,0 +1,595 @@
+// Graphics, sound and video from wasm, through the JS bridge.
+namespace media
+
+const T_APP: u32 = 0
+
+// The elements that JS calls are made on.
+const E_CANVAS_2D: u32 = 0
+const E_CANVAS_GL: u32 = 1
+const E_CANVAS_GPU: u32 = 2
+const E_VIDEO: u32 = 3
+const E_CANVAS_COST: u32 = 4
+
+/// Bouncing particles; plain data, shared by all renderers.
+@derive(std.Default)
+pub struct Particles {
+    /// x, y, dx, dy of each; positions are between 0 and 1.
+    pub all: Vec<f32>
+}
+
+@overflow(wrap)
+fn random(mut seed: u32) -> f32 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 17)
+    seed = seed ^ (seed << 5)
+    seed.to_f32() / 4294967295.0
+}
+
+pub fn particles(count: u64) -> Particles {
+    let seed: u32 = 0x1234_5678
+    let all: Vec<f32> = Vec.with_capacity(count * 4)
+    for _ in 0..count {
+        all.push(random(mut seed))
+        all.push(random(mut seed))
+        all.push((random(mut seed) - 0.5) * 0.01)
+        all.push((random(mut seed) - 0.5) * 0.01)
+    }
+    Particles { all }
+}
+
+pub fn Particles.step(mut p: Particles) {
+    let i: u64 = 0
+    while i < p.all.len() {
+        p.all[i] = p.all[i] + p.all[i + 2]
+        p.all[i + 1] = p.all[i + 1] + p.all[i + 3]
+        if !(p.all[i] >= 0.0 && p.all[i] <= 1.0) { p.all[i + 2] = -p.all[i + 2] }
+        if !(p.all[i + 1] >= 0.0 && p.all[i + 1] <= 1.0) { p.all[i + 3] = -p.all[i + 3] }
+        i += 4
+    }
+}
+
+@derive(std.Default)
+pub struct Model {
+    // Canvas 2D.
+    pub batched: scui.Signal<bool>
+    pub status: scui.Signal<str>
+    pub particles: Particles
+    pub context: scui.js.Object
+    /// Milliseconds spent, and the number of frames.
+    pub spent: f64
+    pub frames: u32
+    pub started: f64
+    // WebGL.
+    pub gl: scui.js.Object
+    pub gl_status: scui.Signal<str>
+    pub gl_particles: Particles
+    // WebGPU.
+    pub gpu: Renderer
+    pub gpu_status: scui.Signal<str>
+    pub gpu_particles: Particles
+    // Video.
+    pub video: scui.js.Object
+    pub video_status: scui.Signal<str>
+    // Web Audio.
+    pub playing: scui.Signal<bool>
+    pub audio: scui.js.Object
+    pub tone: scui.js.Object
+    pub audio_status: scui.Signal<str>
+    pub pitch: scui.Signal<str>
+    // What a call costs.
+    pub report: scui.Signal<str>
+    pub cost_read: f64
+    pub cost_direct: f64
+    pub cost_reentrant: f64
+    pub cost_start: f64
+}
+
+@derive(Copy)
+pub enum Msg {
+    Start2d
+    Frame2d
+    Measured2d
+    SetBatched
+    StartGl
+    FrameGl
+    StartGpu
+    GpuAdapter
+    GpuDevice
+    GpuFailed
+    GpuError
+    FrameGpu
+    Film
+    Filmed
+    FilmFailed
+    Tone
+    SetPitch
+    StopTone
+    Measure
+    Measured
+}
+
+@derive(Copy)
+pub enum Part {
+    Batched
+    Status
+    GlStatus
+    GpuStatus
+    VideoStatus
+    ToneLabel
+    Pitch
+    AudioStatus
+    Report
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    Model {
+        batched: cx.signal(true)
+        status: cx.signal("")
+        particles: particles(2000)
+        context: scui.js.Object { id: 0 }
+        spent: 0.0
+        frames: 0
+        started: 0.0
+        gl: scui.js.Object { id: 0 }
+        gl_status: cx.signal("")
+        gl_particles: particles(COUNT)
+        gpu: std.Default.default<Renderer>()
+        gpu_status: cx.signal("starting")
+        gpu_particles: particles(COUNT)
+        video: scui.js.Object { id: 0 }
+        video_status: cx.signal("stopped")
+        playing: cx.signal(false)
+        audio: scui.js.Object { id: 0 }
+        tone: scui.js.Object { id: 0 }
+        audio_status: cx.signal("silent")
+        pitch: cx.signal("440")
+        report: cx.signal("")
+        cost_read: 0.0
+        cost_direct: 0.0
+        cost_reentrant: 0.0
+        cost_start: 0.0
+    }
+}
+
+fn context_2d(mut m: Model, mut cx: scui.Cx<Msg, Part>, element: u32) -> scui.js.Object needs { scui.Sys } fails { scui.js.Error } {
+    let canvas = scui.js.element(mut cx, element)?
+    scui.js.call(mut m, mut cx, canvas, "getContext", [.Text("2d")])?.object()?
+}
+
+fn draw(m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let context = m.context
+    // Drawing does not lead back into the app: leaf calls.
+    scui.js.set_leaf(mut cx, context, "fillStyle", .Text("#0d1117"))?
+    scui.js.run_numbers(mut cx, context, "fillRect", [0.0, 0.0, 640.0, 400.0])?
+    scui.js.set_leaf(mut cx, context, "fillStyle", .Text("#4cc38a"))?
+    let count = m.particles.all.len() / 4
+    for i in 0..count {
+        let x = m.particles.all[i * 4].to_f64() * 640.0
+        let y = m.particles.all[i * 4 + 1].to_f64() * 400.0
+        scui.js.run_numbers(mut cx, context, "fillRect", [x, y, 3.0, 3.0])?
+    }
+}
+
+/// A whole number the way JS and Rust print it.
+fn whole(x: f64) -> str {
+    "${x.to_u64()}"
+}
+
+/// What the range input chose, in hertz.
+fn hertz(text: [u8]) -> f64 {
+    if text.len() == 0 || text.len() > 9 { return 440.0 }
+    let n: u64 = 0
+    for b in text {
+        if b < 48 || b > 57 { return 440.0 }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n.to_f64()
+}
+
+fn start_tone(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let context = scui.js.construct(mut m, mut cx, scui.js.global(), "AudioContext", [])?
+    let tone = scui.js.call(mut m, mut cx, context, "createOscillator", [])?.object()?
+    let volume = scui.js.call(mut m, mut cx, context, "createGain", [])?.object()?
+    let gain = scui.js.get(mut m, mut cx, volume, "gain")?.object()?
+    scui.js.set(mut m, mut cx, gain, "value", .Number(0.1))?
+    let frequency = scui.js.get(mut m, mut cx, tone, "frequency")?.object()?
+    let pitch = hertz(m.pitch.value)
+    scui.js.set(mut m, mut cx, frequency, "value", .Number(pitch))?
+    let _ = scui.js.call(mut m, mut cx, tone, "connect", [.Object(volume)])?
+    let destination = scui.js.get(mut m, mut cx, context, "destination")?.object()?
+    let _ = scui.js.call(mut m, mut cx, volume, "connect", [.Object(destination)])?
+    scui.js.run(mut m, mut cx, tone, "start", [])?
+    let rate = scui.js.get(mut m, mut cx, context, "sampleRate")?.number()?
+    m.audio_status.set(mut cx, "playing at ${whole(rate)} Hz sample rate")
+    scui.js.hold(mut cx, context)
+    scui.js.hold(mut cx, tone)
+    m.audio = context
+    m.tone = tone
+    m.playing.set(mut cx, true)
+}
+
+fn stop_tone(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    if !m.playing.value { return }
+    let tone = m.tone
+    let context = m.audio
+    try {
+        scui.js.run(mut m, mut cx, tone, "stop", [])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+    try {
+        let _ = scui.js.call(mut m, mut cx, context, "close", [])?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+    scui.js.release(mut cx, tone)
+    scui.js.release(mut cx, context)
+    m.playing.set(mut cx, false)
+    m.audio_status.set(mut cx, "silent")
+}
+
+/// Films the 2D canvas and plays it back in the `<video>`.
+fn film(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let document = scui.js.get(mut m, mut cx, scui.js.global(), "document")?.object()?
+    let source = scui.js.call(mut m, mut cx, document, "querySelector", [.Text("#canvas-2d")])?.object()?
+    let stream = scui.js.call(mut m, mut cx, source, "captureStream", [])?.object()?
+    let video = scui.js.element(mut cx, E_VIDEO)?
+    scui.js.set(mut m, mut cx, video, "srcObject", .Object(stream))?
+    scui.js.call_then(mut m, mut cx, video, "play", [], .Filmed, .FilmFailed)?
+    // Until the promise is settled.
+    scui.js.hold(mut cx, video)
+    m.video = video
+}
+
+fn filmed(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> str needs { scui.Sys } fails { scui.js.Error } {
+    let video = m.video
+    let width = scui.js.get(mut m, mut cx, video, "videoWidth")?.number()?
+    let height = scui.js.get(mut m, mut cx, video, "videoHeight")?.number()?
+    "playing ${whole(width)} x ${whole(height)}"
+}
+
+const CALLS: u64 = 100_000
+
+fn read_calls(mut cx: scui.Cx<Msg, Part>, math: scui.js.Object) needs { scui.Sys } fails { scui.js.Error } {
+    for _ in 0..CALLS {
+        let _ = scui.js.call_numbers(mut cx, math, "abs", [1.5])?
+    }
+}
+
+fn move_calls(mut cx: scui.Cx<Msg, Part>, context: scui.js.Object) needs { scui.Sys } fails { scui.js.Error } {
+    for i in 0..CALLS {
+        scui.js.run_numbers(mut cx, context, "moveTo", [i.to_f64(), 1.0])?
+    }
+}
+
+/// The same calls made so that JS could call the app back during each one.
+fn reentrant_calls(mut m: Model, mut cx: scui.Cx<Msg, Part>, context: scui.js.Object) needs { scui.Sys } fails { scui.js.Error } {
+    for i in 0..CALLS {
+        scui.js.begin(mut cx, true)
+        scui.js.arg_number(mut cx, i.to_f64())
+        scui.js.arg_number(mut cx, 1.0)
+        let _ = scui.js.invoke(mut m, mut cx, scui.INVOKE_CALL, context, "moveTo")?
+    }
+}
+
+/// How much a call into JS costs, and what batching saves.
+fn measure(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let context = context_2d(mut m, mut cx, E_CANVAS_COST)?
+    let math = scui.js.get(mut m, mut cx, scui.js.global(), "Math")?.object()?
+    read_calls(mut cx, math)? // warm up
+    let start = scui.Sys.now()
+    read_calls(mut cx, math)?
+    m.cost_read = scui.Sys.now() - start
+    move_calls(mut cx, context)?
+    let start = scui.Sys.now()
+    move_calls(mut cx, context)?
+    m.cost_direct = scui.Sys.now() - start
+    reentrant_calls(mut m, mut cx, context)?
+    let start = scui.Sys.now()
+    reentrant_calls(mut m, mut cx, context)?
+    m.cost_reentrant = scui.Sys.now() - start
+    m.cost_start = scui.Sys.now()
+    let outer = cx.queueing
+    cx.queueing = true
+    move_calls(mut cx, context)?
+    cx.queueing = outer
+    cx.after_update(.Measured)
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Start2d => {
+            try {
+                let context = context_2d(mut m, mut cx, E_CANVAS_2D)?
+                scui.js.keep(mut cx, context)
+                m.context = context
+                let _ = cx.frames(.Frame2d)
+            } catch {
+                e => m.status.set(mut cx, e.text())
+            }
+        }
+        .Frame2d => {
+            let start = scui.Sys.now()
+            m.particles.step()
+            let outer = cx.queueing
+            cx.queueing = m.batched.value
+            let failure = try {
+                draw(m, mut cx)?
+                ""
+            } catch {
+                e => e.text()
+            }
+            cx.queueing = outer
+            if failure != "" { m.status.set(mut cx, move failure) }
+            // Queued calls run together with the DOM changes, before this.
+            m.started = start
+            cx.after_update(.Measured2d)
+        }
+        .Measured2d => {
+            m.spent += scui.Sys.now() - m.started
+            m.frames += 1
+            if m.frames == 60 {
+                let text = ""
+                text.push_f64_ties_even(m.spent / 60.0, 2)
+                text.push(" ms per frame")
+                m.status.set(mut cx, move text)
+                m.spent = 0.0
+                m.frames = 0
+            }
+        }
+        .SetBatched => {
+            let on = cx.event.checked()
+            m.batched.set(mut cx, on)
+        }
+        .StartGl => start_gl(mut m, mut cx)
+        .FrameGl => frame_gl(mut m, mut cx)
+        .StartGpu => start_gpu(mut m, mut cx)
+        .GpuAdapter => gpu_adapter(mut m, mut cx)
+        .GpuDevice => gpu_device(mut m, mut cx)
+        .GpuFailed => {
+            let e = scui.js.caught(mut cx)
+            m.gpu_status.set(mut cx, e.text())
+        }
+        .GpuError => gpu_error(mut m, mut cx)
+        .FrameGpu => frame_gpu(mut m, mut cx)
+        .Film => {
+            try {
+                film(mut m, mut cx)?
+            } catch {
+                e => m.video_status.set(mut cx, e.text())
+            }
+        }
+        .Filmed => {
+            let text = try {
+                filmed(mut m, mut cx)?
+            } catch {
+                e => e.text()
+            }
+            scui.js.release(mut cx, m.video)
+            m.video_status.set(mut cx, move text)
+        }
+        .FilmFailed => {
+            let e = scui.js.caught(mut cx)
+            scui.js.release(mut cx, m.video)
+            m.video_status.set(mut cx, e.text())
+        }
+        .Tone => {
+            if m.playing.value {
+                stop_tone(mut m, mut cx)
+            } else {
+                try {
+                    start_tone(mut m, mut cx)?
+                } catch {
+                    e => m.audio_status.set(mut cx, e.text())
+                }
+            }
+        }
+        .SetPitch => {
+            let pitch = cx.event.value.clone()
+            m.pitch.set(mut cx, move pitch)
+            if m.playing.value {
+                let tone = m.tone
+                let value = hertz(m.pitch.value)
+                try {
+                    let frequency = scui.js.get(mut m, mut cx, tone, "frequency")?.object()?
+                    scui.js.set(mut m, mut cx, frequency, "value", .Number(value))?
+                } catch {
+                    scui.js.Error { .. } => {}
+                }
+            }
+        }
+        .StopTone => stop_tone(mut m, mut cx)
+        .Measure => {
+            try {
+                measure(mut m, mut cx)?
+            } catch {
+                scui.js.Error { .. } => {}
+            }
+        }
+        .Measured => {
+            let batched = scui.Sys.now() - m.cost_start
+            // Milliseconds for all the calls, as nanoseconds for one.
+            let each = 1000000.0 / CALLS.to_f64()
+            let text = "a call with a result: "
+            text.push_f64_ties_even(m.cost_read * each, 0)
+            text.push(" ns, without: ")
+            text.push_f64_ties_even(m.cost_direct * each, 0)
+            text.push(" ns, batched: ")
+            text.push_f64_ties_even(batched * each, 0)
+            text.push(" ns, and where JS may call back: ")
+            text.push_f64_ties_even(m.cost_reentrant * each, 0)
+            text.push(" ns")
+            m.report.set(mut cx, move text)
+        }
+    }
+}
+
+fn canvas(mut cx: scui.Cx<Msg, Part>, id: str, key: u32) {
+    cx.open("canvas")
+    cx.attr("id", id)
+    cx.attr("width", "640")
+    cx.attr("height", "400")
+    cx.mark(key)
+    cx.close()
+}
+
+fn heading(mut cx: scui.Cx<Msg, Part>, text: str) {
+    cx.open("h2")
+    cx.text(text)
+    cx.close()
+}
+
+fn status(mut cx: scui.Cx<Msg, Part>, id: str, part: Part) {
+    cx.open("output")
+    cx.attr("id", id)
+    cx.bind_text(part)
+    cx.close()
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        // The elements exist once this batch is in the document.
+        cx.after_update(.Start2d)
+        cx.after_update(.StartGl)
+        cx.after_update(.StartGpu)
+        cx.on_cleanup(.StopTone)
+
+        cx.fragment(T_APP)
+        cx.open("h1")
+        cx.text("Graphics, sound and video")
+        cx.close()
+        cx.open("main")
+
+        cx.open("section")
+        heading(mut cx, "Canvas 2D")
+        canvas(mut cx, "canvas-2d", E_CANVAS_2D)
+        cx.open("p")
+        cx.open("label")
+        cx.open("input")
+        cx.attr("type", "checkbox")
+        scui.control(mut m, mut cx, "checked", .Batched, "input", .SetBatched)
+        cx.close()
+        cx.text(" Batch the calls")
+        cx.close()
+        cx.close()
+        cx.open("output")
+        cx.bind_text(.Status)
+        cx.close()
+        cx.close()
+
+        cx.open("section")
+        heading(mut cx, "WebGL")
+        canvas(mut cx, "canvas-gl", E_CANVAS_GL)
+        cx.open("p")
+        status(mut cx, "gl-status", .GlStatus)
+        cx.close()
+        cx.close()
+
+        cx.open("section")
+        heading(mut cx, "WebGPU")
+        canvas(mut cx, "canvas-gpu", E_CANVAS_GPU)
+        cx.open("p")
+        status(mut cx, "gpu-status", .GpuStatus)
+        cx.close()
+        cx.close()
+
+        cx.open("section")
+        heading(mut cx, "Video")
+        cx.open("video")
+        cx.attr("id", "video")
+        cx.attr("muted", "")
+        cx.attr("playsinline", "")
+        cx.mark(E_VIDEO)
+        cx.close()
+        cx.open("p")
+        cx.open("button")
+        cx.attr("id", "film")
+        cx.on("click", .Film)
+        cx.text("Film the first canvas")
+        cx.close()
+        cx.close()
+        status(mut cx, "video-status", .VideoStatus)
+        cx.close()
+
+        cx.open("section")
+        heading(mut cx, "Web Audio")
+        cx.open("p")
+        cx.open("button")
+        cx.attr("id", "tone")
+        cx.on("click", .Tone)
+        cx.bind_text(.ToneLabel)
+        cx.close()
+        cx.text(" ")
+        cx.open("input")
+        cx.attr("type", "range")
+        cx.attr("min", "110")
+        cx.attr("max", "880")
+        scui.control(mut m, mut cx, "value", .Pitch, "input", .SetPitch)
+        cx.close()
+        cx.close()
+        status(mut cx, "audio-status", .AudioStatus)
+        cx.close()
+
+        cx.open("section")
+        heading(mut cx, "What a call costs")
+        cx.open("canvas")
+        cx.attr("width", "10")
+        cx.attr("height", "10")
+        cx.attr("hidden", "")
+        cx.mark(E_CANVAS_COST)
+        cx.close()
+        cx.open("p")
+        cx.open("button")
+        cx.attr("id", "measure")
+        cx.on("click", .Measure)
+        cx.text("Measure")
+        cx.close()
+        cx.close()
+        status(mut cx, "cost", .Report)
+        cx.close()
+
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Batched => {
+                let on = m.batched.read(mut cx)
+                cx.put_bool(on)
+            }
+            .Status => {
+                m.status.track(mut cx)
+                cx.put(m.status.value)
+            }
+            .GlStatus => {
+                m.gl_status.track(mut cx)
+                cx.put(m.gl_status.value)
+            }
+            .GpuStatus => {
+                m.gpu_status.track(mut cx)
+                cx.put(m.gpu_status.value)
+            }
+            .VideoStatus => {
+                m.video_status.track(mut cx)
+                cx.put(m.video_status.value)
+            }
+            .ToneLabel => {
+                let playing = m.playing.read(mut cx)
+                cx.put(if playing { "Stop" } else { "Play a tone" })
+            }
+            .Pitch => {
+                m.pitch.track(mut cx)
+                cx.put(m.pitch.value)
+            }
+            .AudioStatus => {
+                m.audio_status.track(mut cx)
+                cx.put(m.audio_status.value)
+            }
+            .Report => {
+                m.report.track(mut cx)
+                cx.put(m.report.value)
+            }
+        }
+    }
+}

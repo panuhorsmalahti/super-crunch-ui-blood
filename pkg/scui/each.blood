@@ -1,0 +1,263 @@
+// Keyed lists.
+namespace scui
+
+/// In a slot: one more item of the list that `scui.each` is about to show.
+pub fn Cx.key<M, P>(mut cx: Cx<M, P>, key: u64) {
+    cx.keys.push(Key { key, stamp: 0 })
+}
+
+/// An item whose row shows something that can change. `stamp` is any number
+/// that is different when the item is: a version counter, or a hash of what
+/// the row shows (`scui.mix`). The row's bindings are evaluated again when it
+/// changes.
+pub fn Cx.key_stamped<M, P>(mut cx: Cx<M, P>, key: u64, stamp: u64) {
+    cx.keys.push(Key { key, stamp })
+}
+
+/// Fold `value` into a stamp.
+@overflow(wrap)
+pub fn mix(stamp: u64, value: u64) -> u64 {
+    let h = (stamp ^ value) * 0x9E37_79B9_7F4A_7C15
+    h ^ (h >> 29)
+}
+
+/// Fold text into a stamp.
+@overflow(wrap)
+pub fn mix_text(stamp: u64, text: [u8]) -> u64 {
+    let h = stamp ^ 0xCBF2_9CE4_8422_2325
+    for b in text {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01B3
+    }
+    h ^ (h >> 29)
+}
+
+/// The index of the row that the running code is part of. `render` uses it to
+/// find the row's item, and is asked again when the item's stamp changes.
+pub fn Cx.row<M, P>(mut cx: Cx<M, P>) -> u64 {
+    let id = cx.owner
+    while id != NIL && cx.nodes[id].kind != K_ROW {
+        id = cx.nodes[id].owner
+    }
+    // Only views built by `scui.each` have a row.
+    assert id != NIL
+    cx.track(id)
+    cx.nodes[id].a.to_u64()
+}
+
+fn Cx.remove_rows<M, P>(mut cx: Cx<M, P>, gone: Vec<Row>, c: u32) {
+    let tpl = cx.contents[c].tpl
+    let hole = cx.contents[c].hole
+    if cx.templates[tpl].only[hole] && !gone.is_empty() {
+        cx.ops.push(OP_CLEAR)
+        cx.emit_node(cx.contents[c].anchor)
+    } else {
+        for row in gone {
+            cx.remove_view(row.view)
+        }
+    }
+}
+
+/// In a slot: show one view per item given to `cx.key`, and keep them in step
+/// with the list.
+///
+/// Rows are matched by key, moved with as few DOM operations as possible, and
+/// never rebuilt. `build` is called with the index of an item that has no row
+/// yet, and builds exactly one view.
+pub fn each<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, build: (mut A, mut Cx<M, P>, u64) -> ()) {
+    let c = cx.cur_content
+    let slot = cx.owner
+    cx.contents[c].mode = CONTENT_EACH
+    let items = std.mem.take(mut cx.keys)
+    let old = std.mem.take(mut cx.contents[c].rows)
+    let anchor = cx.contents[c].anchor
+    // Rows belong to the list, and what building them reads subscribes nothing.
+    let saved = cx.enter(cx.owner, cx.owner_version, NIL)
+
+    let old_len = old.len()
+    let new_len = items.len()
+    // Rows that did not move at either end.
+    let start: u64 = 0
+    while start < old_len && start < new_len && old[start].key == items[start].key {
+        if old[start].stamp != items[start].stamp {
+            old[start].stamp = items[start].stamp
+            cx.notify(old[start].node)
+        }
+        start += 1
+    }
+    let tail: u64 = 0
+    while tail < old_len - start && tail < new_len - start {
+        let r = old_len - 1 - tail
+        let i = new_len - 1 - tail
+        if old[r].key != items[i].key { break }
+        if old[r].stamp != items[i].stamp {
+            old[r].stamp = items[i].stamp
+            cx.notify(old[r].node)
+        }
+        tail += 1
+    }
+    let new_end = new_len - tail
+    let old_end = old_len - tail
+    if start == new_end && start == old_end {
+        cx.leave(saved)
+        cx.contents[c].rows = old
+        items.clear()
+        if cx.keys.is_empty() { cx.keys = items }
+        return
+    }
+    let after = if tail > 0 { old[old_end].view.first } else { anchor }
+    let middle = old_end - start
+    let fresh = new_end - start
+
+    // Match the rest by key. NIL marks an item without a row.
+    let sources: Vec<u32> = Vec.with_capacity(fresh)
+    for _ in 0..fresh {
+        sources.push(NIL)
+    }
+    let taken: Vec<bool> = Vec.with_capacity(middle)
+    for _ in 0..middle {
+        taken.push(false)
+    }
+    let any_kept = false
+    if middle > 0 && fresh > 0 {
+        let by_key: Map<u64, u32> = Map.with_capacity(middle)
+        for i in 0..middle {
+            by_key.insert(old[start + i].key, i.to_u32())
+        }
+        for j in 0..fresh {
+            // A key that appears twice gets a second, new row.
+            if by_key.lookup(items[start + j].key) is .Some(i) && !taken[i] {
+                taken[i] = true
+                sources[j] = i
+                any_kept = true
+            }
+        }
+    }
+
+    // Whatever was not matched is gone from the list.
+    let gone: Vec<Row> = []
+    for i in 0..middle {
+        if !taken[i] { gone.push(old[start + i]) }
+    }
+    if !any_kept && start == 0 && tail == 0 {
+        cx.remove_rows(gone, c)
+    } else {
+        for row in gone {
+            cx.remove_view(row.view)
+        }
+    }
+    for row in gone {
+        cx.dispose(row.node, row.version)
+    }
+
+    let rows: Vec<Row> = Vec.with_capacity(new_len)
+    for i in 0..start {
+        rows.push(old[i])
+    }
+    if !any_kept {
+        for j in 0..fresh {
+            let index = start + j
+            let node = cx.create_in(slot, K_ROW, CLEAN, index.to_u32(), 0)
+            let version = cx.nodes[node].version
+            let outer = cx.enter(node, version, NIL)
+            cx.builders.push(cx.b)
+            cx.b = Builder {}
+            let mark = cx.result.len()
+            build(mut m, mut cx, index)
+            cx.b = cx.builders.pop() ?? Builder {}
+            cx.leave(outer)
+            // A row is exactly one view.
+            assert cx.result.len() == mark + 1
+            let view = cx.result[mark]
+            cx.result.truncate(mark)
+            cx.insert_view(view, after)
+            rows.push(Row { key: items[index].key, stamp: items[index].stamp, view, node, version })
+        }
+    } else {
+        // Back to front, so that each row's successor is already in place. Rows
+        // on the longest increasing subsequence stay where they are.
+        let stay = longest_increasing(sources)
+        let before = after
+        for _ in 0..fresh {
+            rows.push(Row { key: 0, stamp: 0, view: View { fragment: NIL, first: NIL, last: NIL }, node: NIL, version: 0 })
+        }
+        let j = fresh
+        while j > 0 {
+            j -= 1
+            let index = start + j
+            let item = items[index]
+            if sources[j] != NIL {
+                let row = old[start + sources[j].to_u64()]
+                if row.stamp != item.stamp {
+                    row.stamp = item.stamp
+                    cx.notify(row.node)
+                }
+                if !stay[j] { cx.relocate_view(row.view, before) }
+                before = row.view.first
+                rows[index] = row
+            } else {
+                let node = cx.create_in(slot, K_ROW, CLEAN, index.to_u32(), 0)
+                let version = cx.nodes[node].version
+                let outer = cx.enter(node, version, NIL)
+                cx.builders.push(cx.b)
+                cx.b = Builder {}
+                let mark = cx.result.len()
+                build(mut m, mut cx, index)
+                cx.b = cx.builders.pop() ?? Builder {}
+                cx.leave(outer)
+                assert cx.result.len() == mark + 1
+                let view = cx.result[mark]
+                cx.result.truncate(mark)
+                cx.insert_view(view, before)
+                before = view.first
+                rows[index] = Row { key: item.key, stamp: item.stamp, view, node, version }
+            }
+        }
+    }
+    for i in old_end..old_len {
+        rows.push(old[i])
+    }
+    // Every row knows where its item is.
+    for i in start..rows.len() {
+        let node = rows[i].node
+        cx.nodes[node].a = i.to_u32()
+    }
+    cx.leave(saved)
+    cx.contents[c].rows = rows
+    items.clear()
+    if cx.keys.is_empty() { cx.keys = items }
+}
+
+/// Marks the members of a longest increasing subsequence, ignoring NIL.
+fn longest_increasing(values: Vec<u32>) -> Vec<bool> {
+    let n = values.len()
+    let tails: Vec<u32> = [] // indices into `values`
+    let previous: Vec<u32> = Vec.with_capacity(n)
+    let member: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        previous.push(NIL)
+        member.push(false)
+    }
+    for i in 0..n {
+        let v = values[i]
+        if v == NIL { continue }
+        // The first tail whose value is not below `v`.
+        let low: u64 = 0
+        let high = tails.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if values[tails[mid]] < v { low = mid + 1 } else { high = mid }
+        }
+        if low > 0 { previous[i] = tails[low - 1] }
+        if low == tails.len() {
+            tails.push(i.to_u32())
+        } else {
+            tails[low] = i.to_u32()
+        }
+    }
+    let i = if tails.is_empty() { NIL } else { tails[tails.len() - 1] }
+    while i != NIL {
+        member[i] = true
+        i = previous[i]
+    }
+    member
+}

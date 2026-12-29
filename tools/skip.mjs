@@ -1,8 +1,8 @@
 // What the bindings leave out, and what to use instead. Everything here can
-// still be reached by name through `js::global()`.
+// still be reached by name through `scui.js.global()`.
 
-const VIEW = '`view!`: the framework owns the DOM';
-const RUST = 'plain Rust, without a round trip to JS';
+const VIEW = 'a view (`cx.open`, `cx.attr`, `cx.text`): the framework owns the DOM';
+const BLOOD = 'plain Blood, without a round trip to JS';
 
 /** Whole specifications. */
 export const SPECS = {
@@ -10,12 +10,12 @@ export const SPECS = {
   'webextensions-browser-global': 'only for browser extensions',
   webdriver: 'only for test automation',
   testutils: 'only for tests of browsers themselves',
-  webidl: 'part of the language: `JsError`, typed arrays',
-  xhr: '`web::fetch`',
-  url: RUST,
-  urlpattern: '`web::matches`',
-  encoding: RUST,
-  console: '`log`',
+  webidl: 'part of the bridge: `scui.js.Error`, typed arrays',
+  xhr: '`scui.web.fetch`',
+  url: BLOOD,
+  urlpattern: '`scui.web.matches`',
+  encoding: BLOOD,
+  console: '`scui.log`, `scui.log_error`',
   'wasm-js-api': 'the framework loads the module',
   'wasm-web-api': 'the framework loads the module',
   portals: 'abandoned',
@@ -27,11 +27,11 @@ export const KEEP = new Set(['FormData', 'ProgressEvent']);
 
 /** Single definitions. */
 export const TYPES = {
-  FileReader: '`web::File::text` and `bytes`',
-  FileReaderSync: '`web::File::text` and `bytes`',
-  CustomElementRegistry: 'a component is a Rust function',
-  ShadowRoot: 'a component is a Rust function',
-  ElementInternals: 'a component is a Rust function',
+  FileReader: '`scui.web.File.text` and `bytes`',
+  FileReaderSync: '`scui.web.File.text` and `bytes`',
+  CustomElementRegistry: 'a component is a Blood function',
+  ShadowRoot: 'a component is a Blood function',
+  ElementInternals: 'a component is a Blood function',
   MutationObserver: 'nothing else changes the DOM; the verifier reports it if something does',
   MutationRecord: 'nothing else changes the DOM; the verifier reports it if something does',
   MutationEvent: 'removed from browsers',
@@ -62,18 +62,18 @@ export const MEMBERS = {
   'Document.writeln': VIEW,
   'Document.open': VIEW,
   'Document.close': VIEW,
-  'Document.execCommand': 'deprecated; `web::clipboard_write` for copying',
+  'Document.execCommand': 'deprecated; `scui.web.clipboard_write` for copying',
   'Document.queryCommandEnabled': 'deprecated',
   'Document.queryCommandIndeterm': 'deprecated',
   'Document.queryCommandState': 'deprecated',
   'Document.queryCommandSupported': 'deprecated',
   'Document.queryCommandValue': 'deprecated',
-  'Window.structuredClone': '`Clone`',
-  'WorkerGlobalScope.structuredClone': '`Clone`',
-  'Window.setTimeout': '`set_timeout`, `sleep`',
-  'Window.setInterval': '`set_interval`',
-  'WorkerGlobalScope.setTimeout': '`set_timeout`, `sleep`',
-  'WorkerGlobalScope.setInterval': '`set_interval`',
+  'Window.structuredClone': '`.clone()`',
+  'WorkerGlobalScope.structuredClone': '`.clone()`',
+  'Window.setTimeout': '`cx.set_timeout`',
+  'Window.setInterval': '`cx.set_interval`',
+  'WorkerGlobalScope.setTimeout': '`cx.set_timeout`',
+  'WorkerGlobalScope.setInterval': '`cx.set_interval`',
 };
 
 /** Attributes and operations that change the DOM carry this in the standards. */
@@ -86,4 +86,4 @@ export const skipMember = (type, member) => {
 };
 
 /** `onclick` and friends. */
-export const HANDLER = '`on("event", ..)`, or `on:event` in `view!`';
+export const HANDLER = '`cx.on("event", msg)` in a view, `scui.js.listen` on any other object';

@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir, homedir } from 'node:os';
+import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { brotliCompressSync } from 'node:zlib';
@@ -14,19 +15,54 @@ const INLINE_STYLES_UP_TO = 50_000;
 const HTML_COMMENT = '<!--app-->';
 // A first screen larger than this is reported, as prerendering may not pay off.
 const LARGE_PAGE = 500_000;
+// The module says in its data whether it keeps a mirror of the DOM. See shim.c.
+const VERIFY_OFF = Buffer.from('super-crunch-ui:verify=0');
 
-async function cargo(manifest, name, targetDir, verify) {
-  const args = ['build', '--release', '--target', TARGET, '--manifest-path', manifest, '-p', name];
-  if (verify) args.push('--features', 'super-crunch-ui/verify');
-  try {
-    await run('cargo', args, { maxBuffer: 1 << 26, cwd: dirname(manifest) });
-  } catch (error) {
-    throw new Error(error.stderr || error.message);
-  }
-  return readFile(join(targetDir, TARGET, 'release', `${name.replaceAll('-', '_')}.wasm`));
+// Where the installers of Blood and of LLVM put them, in case PATH lacks them.
+const PATH = [process.env.PATH, join(homedir(), '.blood', 'bin'), '/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin'].join(delimiter);
+
+/** What the build needs to know from an app's package.blood. */
+async function readPackage(dir) {
+  const manifest = join(dir, 'package.blood');
+  const text = await readFile(manifest, 'utf8').catch(() => {
+    throw new Error(`${manifest} is missing: ${dir} is not a Blood package`);
+  });
+  const name = text.match(/^\s*name:\s*"([^"]+)"/m)?.[1];
+  if (!name) throw new Error(`${manifest} has no name`);
+  // An app can say `// super-crunch-ui: prerender = false`.
+  const setting = text.match(/^\s*\/\/+\s*super-crunch-ui:\s*prerender\s*=\s*(true|false)\s*$/m)?.[1];
+  return { name, entry: text.match(/^\s*entry:\s*"([^"]+)"/m)?.[1] ?? `${name}.ww_start`, prerender: setting ? setting === 'true' : undefined };
 }
 
-/** Shrink and speed up the module further, if binaryen is installed. */
+async function blood(dir, { name, entry }) {
+  const scratch = await mkdtemp(join(tmpdir(), 'super-crunch-ui-'));
+  const out = join(scratch, `${name}.wasm`);
+  try {
+    // Optimised for speed across the whole program, as the Rust version was
+    // (`opt-level = 3`, `lto = "fat"`). More flags for the compiler can follow:
+    // `--opt s` makes a module about a quarter smaller, and a little slower.
+    const extra = (process.env.SUPER_CRUNCH_UI_BLOOD_FLAGS ?? '').split(' ').filter(Boolean);
+    if (process.env.SUPER_CRUNCH_UI_NAMES) extra.push('--symbols');
+    await run('blood', ['build', entry, '--emit', 'cdylib', '--target', TARGET, '--release', '--lto', 'full', ...extra, '-o', out], { maxBuffer: 1 << 26, cwd: dir, env: { ...process.env, PATH } });
+    return await readFile(out);
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('`blood` was not found. Install it from https://github.com/anomalyco/blood, with clang and wasm-ld on the PATH.');
+    throw new Error([error.stdout, error.stderr].filter(Boolean).join('\n') || error.message);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/** The same module, with the mirror kept up to date: what a development build and prerendering use. */
+function verified(wasm) {
+  const at = wasm.indexOf(VERIFY_OFF);
+  if (at < 0) throw new Error('the module does not contain the super-crunch-ui runtime');
+  const out = Buffer.from(wasm);
+  out[at + VERIFY_OFF.length - 1] = '1'.charCodeAt(0);
+  return out;
+}
+
+/** Take out the mirror, then shrink and speed up the module further, if binaryen is installed. */
 async function optimize(wasm) {
   let binaryen;
   try {
@@ -36,12 +72,32 @@ async function optimize(wasm) {
     return wasm;
   }
   const module = binaryen.readBinary(wasm);
-  // What rustc uses and every current browser supports. `All` includes proposals.
+  // What clang uses and every current browser supports. `All` includes proposals.
   const F = binaryen.Features;
   const features = [F.MutableGlobals, F.SignExt, F.NontrappingFPToInt, F.BulkMemory, F.BulkMemoryOpt, F.SIMD128, F.ReferenceTypes, F.Multivalue, F.CallIndirectOverlong];
   module.setFeatures(features.reduce((all, f) => all | (f ?? 0), 0));
+  // With the answer known, everything only the mirror needs is unreachable.
+  const verify = module.getExport('scui_verify');
+  if (verify) {
+    const name = binaryen.getExportInfo(verify).value;
+    const { params, results } = binaryen.getFunctionInfo(module.getFunction(name));
+    module.removeFunction(name);
+    module.addFunction(name, params, results, [], module.i32.const(0));
+  }
+  // Only the linker and Blood's own hosts use these.
+  for (const name of ['scui_verify', 'blood_alloc', 'blood_free', '__blood_last_trap_ptr']) {
+    if (module.getExport(name)) module.removeExport(name);
+  }
   binaryen.setOptimizeLevel(3);
   binaryen.setShrinkLevel(0);
+  // Function names, for a profiler: `SUPER_CRUNCH_UI_NAMES=1`. Functions that
+  // the compiler kept apart then stay apart here too.
+  if (process.env.SUPER_CRUNCH_UI_NAMES) {
+    binaryen.setDebugInfo(true);
+    binaryen.setOneCallerInlineMaxSize(0);
+    binaryen.setFlexibleInlineMaxSize(0);
+    binaryen.setAlwaysInlineMaxSize(0);
+  }
   module.optimize();
   const out = Buffer.from(module.emitBinary());
   module.dispose();
@@ -62,9 +118,9 @@ async function minify(source) {
  *
  * A production build is prerendered: the app runs once, here, and the page it
  * produces becomes part of index.html, in place of `<!--app-->`. It is visible
- * before any script or wasm has loaded. An app turns this off with
- * `prerender = false` under `[package.metadata.super-crunch-ui]` in its
- * Cargo.toml, and the `prerender` option overrules that.
+ * before any script or wasm has loaded. An app turns this off with the line
+ * `// super-crunch-ui: prerender = false` in its package.blood, and the
+ * `prerender` option overrules that.
  *
  * With `offline`, a service worker keeps the app usable without a network. The
  * app has to call `web::register_service_worker`.
@@ -74,28 +130,23 @@ async function minify(source) {
 export async function build(dir, { dev = false, singleFile = false, offline = false, prerender: asked, out = resolve(dir, 'dist') } = {}) {
   const started = performance.now();
   dir = resolve(dir);
-  const manifest = join(dir, 'Cargo.toml');
-  const { stdout } = await run('cargo', ['metadata', '--no-deps', '--format-version', '1', '--manifest-path', manifest], { maxBuffer: 1 << 26 });
-  const metadata = JSON.parse(stdout);
-  const crate = metadata.packages.find((p) => resolve(p.manifest_path) === manifest);
-  if (!crate) throw new Error(`${manifest} is not a package`);
-  const name = crate.name;
+  const pkg = await readPackage(dir);
   let html = await readFile(join(dir, 'index.html'), 'utf8');
-  const prerendered = !dev && html.includes(HTML_COMMENT) && (asked ?? crate.metadata?.['super-crunch-ui']?.prerender ?? true);
+  const prerendered = !dev && html.includes(HTML_COMMENT) && (asked ?? pkg.prerender ?? true);
 
-  // The verified build contains the mirror, which prerendering reads. Build the
-  // plain one second so that both do not fight over the same output file.
-  const verified = dev || prerendered ? await cargo(manifest, name, metadata.target_directory, true) : null;
-  const wasm = dev ? verified : await optimize(await cargo(manifest, name, metadata.target_directory, false));
+  // One compilation gives both: the mirror is switched on in a copy, and taken
+  // out of the module that ships.
+  const built = await blood(dir, pkg);
+  const wasm = dev ? verified(built) : await optimize(built);
 
   await rm(out, { recursive: true, force: true });
   await mkdir(join(out, 'super-crunch-ui'), { recursive: true });
   if (prerendered) {
-    const page = await prerender(verified);
+    const page = await prerender(verified(built));
     if (page.length > LARGE_PAGE && asked === undefined) {
       console.warn(
         `${basename(dir)}: the prerendered first screen is ${(page.length / 1e6).toFixed(1)} MB. A page that large is seen sooner but can be used later than without prerendering. ` +
-          'To turn it off, set `prerender = false` under [package.metadata.super-crunch-ui] in Cargo.toml.',
+          'To turn it off, add the line `// super-crunch-ui: prerender = false` to package.blood.',
       );
     }
     html = html.replace(HTML_COMMENT, () => page);
@@ -137,14 +188,14 @@ async function serviceWorker(out, wasm) {
     .sort();
   const hash = createHash('sha256');
   for (const file of files) hash.update(file).update(await readFile(join(out, file)));
-  const rust = WebAssembly.Module.exports(new WebAssembly.Module(wasm)).some((e) => e.name === 'ww_service_worker');
+  const inWasm = WebAssembly.Module.exports(new WebAssembly.Module(wasm)).some((e) => e.name === 'ww_service_worker');
   let source = await readFile(join(RUNTIME, 'sw.js'), 'utf8');
   // Without imports it also runs where service workers cannot be modules.
-  if (!rust) source = source.replace(/^import .*$/m, '');
+  if (!inWasm) source = source.replace(/^import .*$/m, '');
   return source
     .replace("'__VERSION__'", JSON.stringify(hash.digest('hex').slice(0, 16)))
     .replace("['__FILES__']", JSON.stringify(['./', ...files.map((f) => `./${f}`)]))
-    .replace("'__RUST__'", String(rust));
+    .replace("'__RUST__'", String(inWasm));
 }
 
 function report(dir, kind, wasm, started) {

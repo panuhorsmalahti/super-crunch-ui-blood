@@ -1,0 +1,362 @@
+// Signals, memos, selectors and timers.
+//
+// The value of a signal or memo is a field of the app's model: Blood has no
+// shared ownership, so the runtime could not hand out a reference to a value
+// it held itself. What the runtime keeps is the node that others subscribe to.
+namespace scui
+
+/// A piece of state. Reading it with `get` inside `render` subscribes the
+/// part being evaluated to it.
+@derive(std.Default)
+pub struct Signal<T> {
+    pub id: u32
+    pub value: T
+}
+
+pub fn Cx.signal<M, P, T>(mut cx: Cx<M, P>, move value: T) -> Signal<T> {
+    Signal { id: cx.create_in(NIL, K_SIGNAL, CLEAN, 0, 0), value }
+}
+
+/// Read, and subscribe. `signal.value` reads without subscribing.
+pub fn Signal.get<T, M, P>(s: Signal<T>, mut cx: Cx<M, P>) -> view T {
+    cx.track(s.id)
+    s.value
+}
+
+/// Subscribe without reading: then use `signal.value` freely.
+pub fn Signal.track<T, M, P>(s: Signal<T>, mut cx: Cx<M, P>) {
+    cx.track(s.id)
+}
+
+/// Read a copy, and subscribe: for numbers, flags and other small values.
+pub fn Signal.read<T: std.Copy, M, P>(s: Signal<T>, mut cx: Cx<M, P>) -> T {
+    cx.track(s.id)
+    s.value
+}
+
+/// Replace the value. Does nothing if it is equal to the current one.
+pub fn Signal.set<T: Eq, M, P>(mut s: Signal<T>, mut cx: Cx<M, P>, move value: T) {
+    if s.value == value { return }
+    s.value = value
+    cx.notify(s.id)
+}
+
+/// Say that the value was changed in place: `m.rows.value.push(row)`, then
+/// `m.rows.touch(mut cx)`.
+pub fn Signal.touch<T, M, P>(s: Signal<T>, mut cx: Cx<M, P>) {
+    cx.notify(s.id)
+}
+
+/// A cached derived value. Recomputed lazily, and only if an input changed.
+///
+/// `render` computes it when asked for the memo's part, and ends in
+/// `memo.put(mut cx, value)`. Before reading it, bring it up to date:
+/// `scui.fresh(mut m, mut cx, m.total.id)`, then `m.total.get(mut cx)`.
+@derive(std.Default)
+pub struct Memo<T> {
+    pub id: u32
+    pub value: T
+}
+
+pub fn Cx.memo<M, P, T>(mut cx: Cx<M, P>, move part: P, move initial: T) -> Memo<T> {
+    let p = cx.keep_part(move part)
+    Memo { id: cx.create_in(NIL, K_MEMO, DIRTY, p, 0), value: initial }
+}
+
+/// Bring a memo up to date. What runs next reads its current value.
+pub fn fresh<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, memo: u32) {
+    refresh(mut m, mut cx, memo)
+}
+
+/// Bring a memo up to date and subscribe to it: then use `memo.value` freely.
+pub fn watch<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, memo: u32) {
+    refresh(mut m, mut cx, memo)
+    cx.track(memo)
+}
+
+/// Subscribe without reading: then use `memo.value` freely. Call `scui.fresh` first.
+pub fn Memo.track<T, M, P>(memo: Memo<T>, mut cx: Cx<M, P>) {
+    cx.track(memo.id)
+}
+
+/// Read, and subscribe. Call `scui.fresh` first.
+pub fn Memo.get<T, M, P>(memo: Memo<T>, mut cx: Cx<M, P>) -> view T {
+    cx.track(memo.id)
+    memo.value
+}
+
+/// The result of computing the memo. What reads it runs again only if the
+/// value is a different one.
+pub fn Memo.put<T: Eq, M, P>(mut memo: Memo<T>, mut cx: Cx<M, P>, move value: T) {
+    if memo.value == value { return }
+    memo.value = value
+    cx.memo_changed = true
+}
+
+// ---- values the runtime holds -------------------------------------------------------
+
+/// State that belongs to a view rather than to the model: it is created while
+/// a view is built, and goes away with it. A copyable handle, so that parts
+/// and messages can carry it.
+@derive(Copy, Eq, std.Default)
+pub struct Atom {
+    pub id: u32
+    pub version: u32
+}
+
+fn Cx.atom_of<M, P>(mut cx: Cx<M, P>, move value: Val) -> Atom {
+    let slot = if cx.free_atoms.try_pop() is .Some(i) {
+        cx.atoms[i] = value
+        i
+    } else {
+        cx.atoms.push(value)
+        cx.atoms.len().to_u32() - 1
+    }
+    let id = cx.create(K_ATOM, CLEAN, slot, 0)
+    Atom { id, version: cx.nodes[id].version }
+}
+
+pub fn Cx.atom_bool<M, P>(mut cx: Cx<M, P>, value: bool) -> Atom {
+    cx.atom_of(Val.Bool(value))
+}
+
+pub fn Cx.atom_int<M, P>(mut cx: Cx<M, P>, value: i64) -> Atom {
+    cx.atom_of(Val.Int(value))
+}
+
+pub fn Cx.atom_text<M, P>(mut cx: Cx<M, P>, value: str) -> Atom {
+    cx.atom_of(Val.Str(value.clone()))
+}
+
+fn Cx.atom_slot<M, P>(mut cx: Cx<M, P>, a: Atom, track: bool) -> u32 {
+    if !cx.alive(a.id, a.version) || cx.nodes[a.id].kind != K_ATOM { return NIL }
+    if track { cx.track(a.id) }
+    cx.nodes[a.id].a
+}
+
+/// Read, and subscribe. An atom whose view is gone reads as false, 0 or "".
+pub fn Atom.bool<M, P>(a: Atom, mut cx: Cx<M, P>) -> bool {
+    let slot = cx.atom_slot(a, true)
+    if slot == NIL { return false }
+    if cx.atoms[slot] is .Bool(v) { v } else { false }
+}
+
+pub fn Atom.int<M, P>(a: Atom, mut cx: Cx<M, P>) -> i64 {
+    let slot = cx.atom_slot(a, true)
+    if slot == NIL { return 0 }
+    if cx.atoms[slot] is .Int(v) { v } else { 0 }
+}
+
+pub fn Atom.text<M, P>(a: Atom, mut cx: Cx<M, P>) -> str {
+    let slot = cx.atom_slot(a, true)
+    if slot == NIL { return "" }
+    if cx.atoms[slot] is .Str(v) { v.clone() } else { "" }
+}
+
+/// Read without subscribing.
+pub fn Atom.peek_bool<M, P>(a: Atom, mut cx: Cx<M, P>) -> bool {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return false }
+    if cx.atoms[slot] is .Bool(v) { v } else { false }
+}
+
+pub fn Atom.peek_int<M, P>(a: Atom, mut cx: Cx<M, P>) -> i64 {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return 0 }
+    if cx.atoms[slot] is .Int(v) { v } else { 0 }
+}
+
+pub fn Atom.peek_text<M, P>(a: Atom, mut cx: Cx<M, P>) -> str {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return "" }
+    if cx.atoms[slot] is .Str(v) { v.clone() } else { "" }
+}
+
+/// Replace the value. Does nothing if it is equal to the current one.
+pub fn Atom.set_bool<M, P>(a: Atom, mut cx: Cx<M, P>, value: bool) {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return }
+    if cx.atoms[slot] is .Bool(v) && v == value { return }
+    cx.atoms[slot] = Val.Bool(value)
+    cx.notify(a.id)
+}
+
+pub fn Atom.set_int<M, P>(a: Atom, mut cx: Cx<M, P>, value: i64) {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return }
+    if cx.atoms[slot] is .Int(v) && v == value { return }
+    cx.atoms[slot] = Val.Int(value)
+    cx.notify(a.id)
+}
+
+pub fn Atom.set_text<M, P>(a: Atom, mut cx: Cx<M, P>, value: str) {
+    let slot = cx.atom_slot(a, false)
+    if slot == NIL { return }
+    if cx.atoms[slot] is .Str(v) && v == value { return }
+    cx.atoms[slot] = Val.Str(value.clone())
+    cx.notify(a.id)
+}
+
+// ---- selectors ------------------------------------------------------------------------
+
+/// Answers "is `key` the selected one?" for many keys at once.
+///
+/// With a plain signal, changing the selection in a list re-evaluates every row.
+/// With a selector only the two affected rows are touched.
+@derive(Copy, Eq, std.Default)
+pub struct Selector {
+    pub index: u32
+}
+
+pub fn Cx.selector<M, P>(mut cx: Cx<M, P>) -> Selector {
+    let scope = cx.create_in(NIL, K_SCOPE, CLEAN, 0, 0)
+    cx.selectors.push(SelectorState { scope })
+    Selector { index: cx.selectors.len().to_u32() - 1 }
+}
+
+fn Cx.selector_flag<M, P>(mut cx: Cx<M, P>, s: u32, key: u64, value: bool) {
+    let flag = cx.selectors[s].entries.lookup(key) ?? NIL
+    if flag == NIL || cx.nodes[flag].kind != K_FLAG { return }
+    let now: u32 = if value { 1 } else { 0 }
+    if cx.nodes[flag].a != now {
+        cx.nodes[flag].a = now
+        cx.notify(flag)
+    }
+}
+
+/// Make `key` the selected one.
+pub fn Selector.select<M, P>(s: Selector, mut cx: Cx<M, P>, key: u64) {
+    let i = s.index
+    if cx.selectors[i].has_current && cx.selectors[i].current == key { return }
+    if cx.selectors[i].has_current {
+        let old = cx.selectors[i].current
+        cx.selector_flag(i, old, false)
+    }
+    cx.selectors[i].has_current = true
+    cx.selectors[i].current = key
+    cx.selector_flag(i, key, true)
+}
+
+/// Select nothing.
+pub fn Selector.clear<M, P>(s: Selector, mut cx: Cx<M, P>) {
+    let i = s.index
+    if !cx.selectors[i].has_current { return }
+    let old = cx.selectors[i].current
+    cx.selectors[i].has_current = false
+    cx.selector_flag(i, old, false)
+}
+
+/// Whether `key` is selected. Subscribes to changes for this key only.
+pub fn Selector.is<M, P>(s: Selector, mut cx: Cx<M, P>, key: u64) -> bool {
+    let i = s.index
+    let known = cx.selectors[i].entries.lookup(key) ?? NIL
+    let flag = if known != NIL {
+        known
+    } else {
+        if cx.selectors[i].entries.len() >= cx.selectors[i].sweep_at { cx.selector_sweep(i) }
+        let on: u32 = if cx.selectors[i].has_current && cx.selectors[i].current == key { 1 } else { 0 }
+        let flag = cx.create_in(cx.selectors[i].scope, K_FLAG, CLEAN, on, 0)
+        cx.selectors[i].entries.insert(key, flag)
+        flag
+    }
+    cx.track(flag)
+    cx.nodes[flag].a != 0
+}
+
+/// Drop the flags that nothing reads any more.
+fn Cx.selector_sweep<M, P>(mut cx: Cx<M, P>, s: u32) {
+    let entries = std.mem.take(mut cx.selectors[s].entries)
+    let kept: Map<u64, u32> = Map.new()
+    for pair in move entries.into_entries() {
+        let flag = pair.1
+        if cx.nodes[flag].sub != NIL {
+            kept.insert(pair.0, flag)
+        } else {
+            cx.dispose(flag, cx.nodes[flag].version)
+        }
+    }
+    let size = kept.len() * 2
+    cx.selectors[s].sweep_at = if size > 64 { size } else { 64 }
+    cx.selectors[s].entries = kept
+}
+
+// ---- timers and the like ------------------------------------------------------------------
+
+/// A running timer. It also stops when the view that started it goes away.
+@derive(Copy, Eq, std.Default)
+pub struct Timer {
+    pub id: u32
+    pub version: u32
+}
+
+fn Cx.start_timer<M, P>(mut cx: Cx<M, P>, kind: u32, ms: f64, move msg: M) -> Timer {
+    let m = cx.keep_msg(move msg)
+    let repeat: u32 = if kind == TIMER_INTERVAL || kind == TIMER_FRAMES { 1 } else { 0 }
+    let id = cx.create(K_TIMER, CLEAN, m, repeat)
+    cx.commands.push(Command { kind, id, ms })
+    Timer { id, version: cx.nodes[id].version }
+}
+
+/// Send `msg` to `update` after `ms` milliseconds.
+pub fn Cx.set_timeout<M, P>(mut cx: Cx<M, P>, ms: f64, move msg: M) -> Timer {
+    cx.start_timer(TIMER_TIMEOUT, ms, move msg)
+}
+
+/// Send `msg` every `ms` milliseconds, until cancelled.
+pub fn Cx.set_interval<M, P>(mut cx: Cx<M, P>, ms: f64, move msg: M) -> Timer {
+    cx.start_timer(TIMER_INTERVAL, ms, move msg)
+}
+
+/// Send `msg` right before the next paint.
+pub fn Cx.request_frame<M, P>(mut cx: Cx<M, P>, move msg: M) -> Timer {
+    cx.start_timer(TIMER_FRAME, 0.0, move msg)
+}
+
+/// Send `msg` before every paint, until cancelled.
+pub fn Cx.frames<M, P>(mut cx: Cx<M, P>, move msg: M) -> Timer {
+    cx.start_timer(TIMER_FRAMES, 0.0, move msg)
+}
+
+pub fn Cx.cancel<M, P>(mut cx: Cx<M, P>, timer: Timer) {
+    cx.dispose(timer.id, timer.version)
+}
+
+/// Send `msg` once the DOM reflects the current state, to measure layout for
+/// example. State it changes is applied right after, before the next paint.
+/// It is not sent if the surrounding view is gone by then.
+pub fn Cx.after_update<M, P>(mut cx: Cx<M, P>, move msg: M) {
+    cx.after.push(After { owner: cx.owner, version: cx.owner_version, msg })
+}
+
+/// Send `msg` when the surrounding view, row or effect run goes away.
+pub fn Cx.on_cleanup<M, P>(mut cx: Cx<M, P>, move msg: M) {
+    let m = cx.keep_msg(move msg)
+    let _ = cx.create(K_CLEANUP, CLEAN, m, 0)
+}
+
+/// Send `msg` to `update` before this batch ends. This is how `render`, which
+/// cannot change the model's state, asks for a change.
+pub fn Cx.post<M, P>(mut cx: Cx<M, P>, move msg: M) {
+    cx.posted.push(msg)
+}
+
+// ---- events -------------------------------------------------------------------------------
+
+/// `checked` of the target, if it is a checkbox or radio button.
+pub fn Event.checked(e: Event) -> bool { (e.flags & EVENT_CHECKED) != 0 }
+pub fn Event.repeat(e: Event) -> bool { (e.flags & EVENT_REPEAT) != 0 }
+pub fn Event.ctrl(e: Event) -> bool { (e.flags & EVENT_CTRL) != 0 }
+pub fn Event.shift(e: Event) -> bool { (e.flags & EVENT_SHIFT) != 0 }
+pub fn Event.alt(e: Event) -> bool { (e.flags & EVENT_ALT) != 0 }
+pub fn Event.meta(e: Event) -> bool { (e.flags & EVENT_META) != 0 }
+
+/// Has no effect on touch, wheel and scroll events, whose listeners are
+/// passive so that they cannot delay scrolling.
+pub fn Cx.prevent_default<M, P>(mut cx: Cx<M, P>) {
+    cx.event.result |= DISPATCH_PREVENT_DEFAULT
+}
+
+/// Skip the handlers on ancestors of this element.
+pub fn Cx.stop_propagation<M, P>(mut cx: Cx<M, P>) {
+    cx.event.result |= DISPATCH_STOP_PROPAGATION
+}

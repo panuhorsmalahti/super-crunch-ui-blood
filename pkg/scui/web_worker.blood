@@ -1,0 +1,272 @@
+// Workers run the same wasm module on another thread, with a memory of their
+// own. They have everything except the DOM, and talk through messages.
+//
+// A worker starts in the app's `ww_worker` export, with the number that
+// `spawn` was given. See `scui.start_worker`, and tests/app/glue.blood for
+// an app that has workers.
+namespace scui.web
+
+/// A running worker. Terminated when the view, row, effect run or task that
+/// started it goes away.
+@derive(Copy, Eq, std.Default)
+pub struct Worker {
+    pub object: scui.js.Object
+}
+
+fn start<M, P>(mut cx: scui.Cx<M, P>, entry: u32) -> Worker needs { scui.Sys } fails { scui.js.Error } {
+    let id = scui.Sys.worker_start(entry)
+    if id == 0 { fail scui.js.error("Unavailable", "browser APIs cannot be used here") }
+    // As for an object that a call returned: it is this batch's, unless kept.
+    cx.retain(id)
+    cx.pool.push(id)
+    let object = scui.js.Object { id }
+    let _ = scui.js.finally(mut cx, object, "terminate")
+    Worker { object }
+}
+
+/// Start a worker. `entry` tells the app's `ww_worker` what this one is for.
+pub fn spawn<M, P>(mut cx: scui.Cx<M, P>, entry: u32) -> Worker needs { scui.Sys } fails { scui.js.Error } {
+    start(mut cx, entry)?
+}
+
+pub fn Worker.send<M, P>(w: Worker, mut cx: scui.Cx<M, P>, message: scui.js.Value) needs { scui.Sys } fails { scui.js.Error } {
+    let _ = scui.js.call_leaf(mut cx, w.object, "postMessage", [message.clone()])?
+}
+
+pub fn Worker.send_bytes<M, P>(w: Worker, mut cx: scui.Cx<M, P>, data: [u8]) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.begin(mut cx, false)
+    scui.js.arg_bytes(mut cx, data, false)
+    let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_CALL, w.object, "postMessage")?
+}
+
+/// `msg` is sent for each message from the worker: `message` has it.
+pub fn Worker.on_message<M, P>(w: Worker, mut cx: scui.Cx<M, P>, move msg: M) needs { scui.Sys } {
+    scui.js.listen(mut cx, w.object, "message", move msg)
+}
+
+/// `msg` is sent if the worker crashes: `error_text` says why.
+pub fn Worker.on_error<M, P>(w: Worker, mut cx: scui.Cx<M, P>, move msg: M) needs { scui.Sys } {
+    scui.js.listen(mut cx, w.object, "error", move msg)
+}
+
+/// In a message handler: what was sent.
+pub fn message<M, P>(mut cx: scui.Cx<M, P>) -> scui.js.Value needs { scui.Sys } fails { scui.js.Error } {
+    let event = scui.js.argument(cx, 0).object()?
+    scui.js.get_leaf(mut cx, event, "data")?
+}
+
+/// In a message handler: the bytes that were sent with `send_bytes` or `post_bytes`.
+pub fn message_bytes<M, P>(mut cx: scui.Cx<M, P>) -> Vec<u8> needs { scui.Sys } fails { scui.js.Error } {
+    let data = message(mut cx)?.object()?
+    scui.js.bytes(mut cx, data)?
+}
+
+/// In the message of `on_error`, or the `failed` message of `run_in_worker`.
+pub fn error_text<M, P>(mut cx: scui.Cx<M, P>) -> str needs { scui.Sys } {
+    let .Object(event) = scui.js.argument(cx, 0) else { return "" }
+    text_of(mut cx, event, "message")
+}
+
+// ---- inside a worker ----------------------------------------------------------------------
+
+/// Whether this code runs in a worker rather than in a page.
+pub fn in_worker<M, P>(mut cx: scui.Cx<M, P>) -> bool needs { scui.Sys } {
+    !scui.js.has(mut cx, scui.js.global(), "document")
+}
+
+/// In a worker: `msg` is sent for each message from the page.
+pub fn on_message<M, P>(mut cx: scui.Cx<M, P>, move msg: M) needs { scui.Sys } {
+    scui.js.listen(mut cx, scui.js.global(), "message", move msg)
+}
+
+/// In a worker: send a message to the page.
+pub fn post<M, P>(mut cx: scui.Cx<M, P>, message: scui.js.Value) needs { scui.Sys } fails { scui.js.Error } {
+    let _ = scui.js.call_leaf(mut cx, scui.js.global(), "postMessage", [message.clone()])?
+}
+
+pub fn post_bytes<M, P>(mut cx: scui.Cx<M, P>, data: [u8]) needs { scui.Sys } fails { scui.js.Error } {
+    scui.js.begin(mut cx, false)
+    scui.js.arg_bytes(mut cx, data, false)
+    let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_CALL, scui.js.global(), "postMessage")?
+}
+
+// ---- one job ------------------------------------------------------------------------------
+
+/// Run a job on another thread: start a worker with `entry`, send it
+/// `input`, and wait for its one answer. In the worker, `message_bytes` has
+/// the input and `post_bytes` sends the answer. Here, `done` is sent when it
+/// arrives, with `message_bytes` having it, or `failed` if the worker
+/// crashes. Either way the worker is stopped, as it is when the surroundings
+/// go away first.
+///
+/// This starts a worker for each call, which takes a few milliseconds. For
+/// many small jobs, keep one `Worker` and send it messages.
+pub fn run_in_worker<M, P>(mut cx: scui.Cx<M, P>, entry: u32, input: [u8], move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let scope = cx.create(scui.K_ONCE, scui.CLEAN, scui.NIL, scui.NIL)
+    let version = cx.nodes[scope].version
+    let saved = cx.enter(scope, version, scui.NIL)
+    let started: Option<Worker> = try {
+        Option.Some(start(mut cx, entry)?)
+    } catch {
+        scui.js.Error { .. } => Option.None
+    }
+    let .Some(worker) = started else {
+        cx.leave(saved)
+        cx.dispose(scope, version)
+        fail scui.js.error("Unavailable", "browser APIs cannot be used here")
+    }
+    worker.on_message(mut cx, move done)
+    worker.on_error(mut cx, move failed)
+    cx.leave(saved)
+    // Whichever answer comes takes the worker and the other listener with it.
+    let child = cx.nodes[scope].child
+    while child != scui.NIL {
+        if cx.nodes[child].kind == scui.K_LISTENER {
+            let callback = cx.nodes[child].child
+            if callback != scui.NIL {
+                cx.nodes[callback].cursor = scope
+                cx.nodes[callback].run = version
+            }
+        }
+        child = cx.nodes[child].next
+    }
+    try {
+        worker.send_bytes(mut cx, input)?
+    } catch {
+        e => {
+            cx.dispose(scope, version)
+            fail e
+        }
+    }
+}
+
+// ---- shared memory ------------------------------------------------------------------------
+
+/// Memory that several workers can use at once: a `SharedArrayBuffer`. Send
+/// its `buffer` to a worker, and wrap it again there with `shared_from`.
+///
+/// Browsers only allow this on pages that are cross-origin isolated (the
+/// `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers).
+@derive(Copy, Eq, std.Default)
+pub struct SharedBytes {
+    pub buffer: scui.js.Object
+    /// An `Int32Array` over the buffer, for atomics.
+    pub words: scui.js.Object
+}
+
+/// `len` is in bytes, and has to be a multiple of four.
+pub fn shared<M, P>(mut cx: scui.Cx<M, P>, len: u64) -> SharedBytes needs { scui.Sys } fails { scui.js.Error } {
+    let buffer = scui.js.construct_leaf(mut cx, scui.js.global(), "SharedArrayBuffer", [scui.js.Value.Number(len.to_f64())])?
+    shared_from(mut cx, buffer)?
+}
+
+pub fn shared_from<M, P>(mut cx: scui.Cx<M, P>, buffer: scui.js.Object) -> SharedBytes needs { scui.Sys } fails { scui.js.Error } {
+    let words = scui.js.construct_leaf(mut cx, scui.js.global(), "Int32Array", [scui.js.Value.Object(buffer)])?
+    SharedBytes { buffer, words }
+}
+
+/// Keep both handles until `release`.
+pub fn SharedBytes.hold<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>) {
+    scui.js.hold(mut cx, s.buffer)
+    scui.js.hold(mut cx, s.words)
+}
+
+pub fn SharedBytes.release<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>) {
+    scui.js.release(mut cx, s.buffer)
+    scui.js.release(mut cx, s.words)
+}
+
+/// Not atomic: use the methods below to agree on who may access what.
+pub fn SharedBytes.read(s: SharedBytes, offset: u64, mut into: [u8]) needs { scui.Sys } {
+    scui.js.read_bytes(s.buffer, offset, mut into)
+}
+
+pub fn SharedBytes.write(s: SharedBytes, offset: u64, from: [u8]) needs { scui.Sys } {
+    scui.js.write_bytes(s.buffer, offset, from)
+}
+
+pub fn SharedBytes.read_f32s(s: SharedBytes, offset: u64, count: u64) -> Vec<f32> needs { scui.Sys } {
+    let raw: Vec<u8> = Vec.zeroed_u8(count * 4)
+    scui.js.read_bytes(s.buffer, offset, mut raw)
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * 4
+        let bits = raw[at].to_u32() | (raw[at + 1].to_u32() << 8) | (raw[at + 2].to_u32() << 16) | (raw[at + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+pub fn SharedBytes.write_f32s(s: SharedBytes, offset: u64, data: [f32]) needs { scui.Sys } {
+    let raw: Vec<u8> = Vec.with_capacity(data.len() * 4)
+    for x in data {
+        let bits = std.f32.to_bits(x)
+        raw.push((bits & 0xFF).to_u8())
+        raw.push(((bits >> 8) & 0xFF).to_u8())
+        raw.push(((bits >> 16) & 0xFF).to_u8())
+        raw.push((bits >> 24).to_u8())
+    }
+    scui.js.write_bytes(s.buffer, offset, raw)
+}
+
+fn SharedBytes.atomic<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, method: str, index: u64, value: i32) -> scui.js.Value needs { scui.Sys } fails { scui.js.Error } {
+    let atomics = object_of(mut cx, scui.js.global(), "Atomics")?
+    scui.js.call_leaf(mut cx, atomics, method, [scui.js.Value.Object(s.words), scui.js.Value.Number(index.to_f64()), scui.js.Value.Number(value.to_f64())])?
+}
+
+/// Atomically read the `i32` at `index`, which counts in units of four bytes.
+pub fn SharedBytes.load<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, index: u64) -> i32 needs { scui.Sys } fails { scui.js.Error } {
+    let atomics = object_of(mut cx, scui.js.global(), "Atomics")?
+    scui.js.call_leaf(mut cx, atomics, "load", [scui.js.Value.Object(s.words), scui.js.Value.Number(index.to_f64())])?.number()?.to_i64().to_i32()
+}
+
+pub fn SharedBytes.store<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, index: u64, value: i32) needs { scui.Sys } fails { scui.js.Error } {
+    let _ = s.atomic(mut cx, "store", index, value)?
+}
+
+/// Returns the value before the addition.
+pub fn SharedBytes.add<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, index: u64, value: i32) -> i32 needs { scui.Sys } fails { scui.js.Error } {
+    s.atomic(mut cx, "add", index, value)?.number()?.to_i64().to_i32()
+}
+
+/// Block until the value at `index` is no longer `current`. Only in workers.
+pub fn SharedBytes.wait<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, index: u64, current: i32) needs { scui.Sys } fails { scui.js.Error } {
+    let _ = s.atomic(mut cx, "wait", index, current)?
+}
+
+/// Wake up to `count` workers that wait on `index`. Returns how many woke.
+pub fn SharedBytes.notify<M, P>(s: SharedBytes, mut cx: scui.Cx<M, P>, index: u64, count: i32) -> i32 needs { scui.Sys } fails { scui.js.Error } {
+    s.atomic(mut cx, "notify", index, count)?.number()?.to_i64().to_i32()
+}
+
+// ---- service workers ----------------------------------------------------------------------
+
+/// Register the service worker that `super-crunch-ui build --offline`
+/// generates (`"./sw.js"` with the scope `"./"`), or one of your own. `done`
+/// gets the registration.
+///
+/// Some browsers only take classic scripts: when `failed` arrives for a
+/// `module`, try again without.
+pub fn register_service_worker<M, P>(mut cx: scui.Cx<M, P>, script: str, scope: str, module: bool, move done: M, move failed: M) needs { scui.Sys } fails { scui.js.Error } {
+    let navigator = object_of(mut cx, scui.js.global(), "navigator")?
+    let container = object_of(mut cx, navigator, "serviceWorker")?
+    let options: Vec<scui.js.Field> = []
+    options.push(scui.js.field("scope", scui.js.Value.Text(scope.clone())))
+    if module { options.push(scui.js.field("type", scui.js.Value.Text("module"))) }
+    scui.js.call_then_leaf(mut cx, container, "register", [scui.js.Value.Text(script.clone()), scui.js.Value.Record(move options)], move done, move failed)?
+}
+
+/// In the app's `ww_service_worker`: `msg` is sent for each request that the
+/// generated `sw.js` asks about, with the `Request` as `scui.js.argument(cx,
+/// 0)`. `scui.js.reply` with a `Response` or a promise of one, or with
+/// nothing to leave the request to the cache.
+pub fn on_fetch<M, P>(mut cx: scui.Cx<M, P>, move msg: M) needs { scui.Sys } {
+    let c = scui.js.callback(mut cx, move msg)
+    scui.js.begin(mut cx, false)
+    scui.js.arg(mut cx, scui.js.Value.Callback(c))
+    try {
+        let _ = scui.js.invoke_leaf(mut cx, scui.INVOKE_SET, scui.js.global(), "__superCrunchFetch")?
+    } catch {
+        scui.js.Error { .. } => {}
+    }
+}

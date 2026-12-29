@@ -1,0 +1,192 @@
+// Plain data and the operations on it. Nothing here knows about the UI.
+namespace board
+
+pub const COLUMNS: [str; 4] = ["Backlog", "In progress", "Review", "Done"]
+
+@derive(Eq, std.Default)
+pub struct Step {
+    pub id: u32
+    pub text: str
+    pub done: bool
+}
+
+@derive(Eq, std.Default)
+pub struct Task {
+    pub id: u32
+    pub column: u64
+    pub title: str
+    pub urgent: bool
+    pub tags: Vec<str>
+    pub steps: Vec<Step>
+}
+
+@derive(Eq, std.Default)
+pub struct Board {
+    /// In display order within each column.
+    pub tasks: Vec<Task>
+    priv next_id: u32
+}
+
+fn sample(mut board: Board, column: u64, title: str, tags: [str], steps: [(str, bool)]) {
+    let id = board.add_task(column, title)
+    board.with_task(id) { t =>
+        for tag in tags {
+            t.tags.push(tag.clone())
+        }
+    }
+    for step in steps {
+        let added = board.add_step(id, step.0)
+        board.with_step(id, added) { s => s.done = step.1 }
+    }
+}
+
+pub fn Board.sample() -> Board {
+    let board = Board { tasks: [], next_id: 1 }
+    sample(mut board, 0, "Write the release notes", ["docs"], [("Collect changes", true), ("Draft", false)])
+    sample(mut board, 0, "Try the new font", ["design", "ui"], [])
+    sample(mut board, 1, "Keyboard shortcuts", ["ui"], [("Undo and redo", true), ("Search", true), ("Help page", false)])
+    sample(mut board, 1, "Faster startup", ["performance"], [("Measure", true), ("Prerender", false)])
+    sample(mut board, 2, "Import from CSV", ["data"], [("Quoted fields", true), ("Émojis 🎉", false)])
+    sample(mut board, 3, "Dark mode", ["design"], [("Pick colors", true), ("Ship it", true)])
+    board
+}
+
+fn Board.id(mut board: Board) -> u32 {
+    board.next_id += 1
+    board.next_id - 1
+}
+
+/// Where the task with this id is.
+pub fn Board.position(board: Board, id: u32) -> Option<u64> {
+    for i in 0..board.tasks.len() {
+        if board.tasks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Board.with_task(mut board: Board, id: u32, f: (mut Task) -> ()) {
+    if board.position(id) is .Some(at) { f(mut board.tasks[at]) }
+}
+
+pub fn Board.with_step(mut board: Board, task: u32, step: u32, f: (mut Step) -> ()) {
+    let .Some(at) = board.position(task) else { return }
+    for i in 0..board.tasks[at].steps.len() {
+        if board.tasks[at].steps[i].id == step {
+            f(mut board.tasks[at].steps[i])
+            return
+        }
+    }
+}
+
+pub fn Board.add_task(mut board: Board, column: u64, title: str) -> u32 {
+    let id = board.id()
+    board.tasks.push(Task { id, column, title: title.clone(), urgent: false, tags: [], steps: [] })
+    id
+}
+
+pub fn Board.add_step(mut board: Board, task: u32, text: str) -> u32 {
+    let id = board.id()
+    board.with_task(task) { t => t.steps.push(Step { id, text: text.clone(), done: false }) }
+    id
+}
+
+pub fn Board.shift_column(mut board: Board, id: u32, by: i64) {
+    let last = COLUMNS.len().to_i64() - 1
+    board.with_task(id) { t =>
+        let to = t.column.to_i64() + by
+        t.column = if to < 0 { 0 } else if to > last { last.to_u64() } else { to.to_u64() }
+    }
+}
+
+pub fn Board.move_to_end(mut board: Board, id: u32, column: u64) {
+    let .Some(at) = board.position(id) else { return }
+    let .Some(task) = board.tasks.try_remove(at) else { return }
+    task.column = column
+    board.tasks.push(move task)
+}
+
+pub fn Board.place_before(mut board: Board, id: u32, target: u32) {
+    if id == target { return }
+    let .Some(from) = board.position(id) else { return }
+    let .Some(task) = board.tasks.try_remove(from) else { return }
+    if board.position(target) is .Some(to) {
+        task.column = board.tasks[to].column
+        board.tasks.insert(to, move task) ?? ()
+    } else {
+        board.tasks.insert(from, move task) ?? ()
+    }
+}
+
+/// Steps that are done, and all of them.
+pub fn Board.totals(board: Board) -> (u64, u64) {
+    let done: u64 = 0
+    let all: u64 = 0
+    for task in board.tasks {
+        for step in task.steps {
+            if step.done { done += 1 }
+            all += 1
+        }
+    }
+    (done, all)
+}
+
+/// The generator of the random changes: xorshift.
+@overflow(wrap)
+pub fn next(mut seed: u32) -> u32 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 17)
+    seed = seed ^ (seed << 5)
+    seed
+}
+
+fn below(mut seed: u32, n: u64) -> u64 {
+    next(mut seed).to_u64() % (if n == 0 { 1 } else { n })
+}
+
+pub fn Board.random_change(mut board: Board, mut seed: u32) {
+    let count = board.tasks.len()
+    let a = below(mut seed, count)
+    let b = below(mut seed, count)
+    let kind = below(mut seed, 10)
+    if kind == 0 {
+        if count < 60 {
+            let column = below(mut seed, COLUMNS.len())
+            let id = board.add_task(column, "Task ${below(mut seed, 1000)} <&> é🎉")
+            let tags = below(mut seed, 4)
+            board.with_task(id) { t =>
+                for tag in ["ui", "data", "docs"][0..tags] {
+                    t.tags.push(tag.clone())
+                }
+            }
+        }
+        return
+    }
+    // The two tasks it is about: without any, nothing else can change.
+    if count == 0 { return }
+    let a = board.tasks[a].id
+    let b = board.tasks[b].id
+    match kind {
+        1 => {
+            if count > 3 { board.tasks.retain { t => t.id != a } }
+        }
+        2 | 3 => board.place_before(a, b)
+        4 => {
+            let by = below(mut seed, 3).to_i64() - 1
+            board.shift_column(a, by)
+        }
+        5 => board.with_task(a) { t => t.urgent = !t.urgent }
+        6 => {
+            let _ = board.add_step(a, "Step ${below(mut seed, 1000)}")
+        }
+        7 => board.with_task(a) { t =>
+            let at = below(mut seed, t.steps.len())
+            if at < t.steps.len() { t.steps[at].done = !t.steps[at].done }
+        }
+        8 => board.with_task(a) { t => t.steps.reverse() }
+        9 => board.with_task(a) { t =>
+            t.steps.truncate(5)
+            t.title = "Renamed ${below(mut seed, 1000)}"
+        }
+        _ => {}
+    }
+}

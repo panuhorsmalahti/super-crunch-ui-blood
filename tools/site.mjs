@@ -5,18 +5,20 @@
 //   npm run site
 import { writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { buildAll } from '../bench/build.mjs';
+import { RUST_NAME } from '../bench/baseline.mjs';
+import { buildAll, RUST } from '../bench/build.mjs';
 import { cells, tables } from '../bench/report.mjs';
 import { build } from '../bin/build.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const OUT = join(ROOT, 'site');
-const FRAMEWORKS = [['super-crunch-ui', 'super-crunch-ui'], ['react', 'React'], ['react-tuned', 'React, tuned'], ['solid', 'Solid'], ['vanilla', 'Plain JavaScript']];
+// The second is the Rust implementation this one was converted from: see bench/baseline.mjs.
+const FRAMEWORKS = [['super-crunch-ui', 'super-crunch-ui'], [RUST, RUST_NAME], ['react', 'React'], ['react-tuned', 'React, tuned'], ['solid', 'Solid'], ['vanilla', 'Plain JavaScript']];
 // Which versions exist of each app.
 const AVAILABLE = {
-  tracker: ['super-crunch-ui', 'react', 'solid'],
+  tracker: ['super-crunch-ui', RUST, 'react', 'solid'],
   grid: FRAMEWORKS.map(([id]) => id),
-  rows: ['super-crunch-ui', 'react', 'solid', 'vanilla'],
+  rows: ['super-crunch-ui', RUST, 'react', 'solid', 'vanilla'],
 };
 
 await buildAll(['tracker', 'rows', 'grid'], { out: OUT, singleFile: true });
@@ -83,7 +85,7 @@ th[scope=row] { font-weight: 400; text-align: left; }
 <h2>Examples</h2>
 <ul>
 <li><a href="./board/index.html">Task board</a>: drag and drop, inline editing, filters, undo, and a chaos mode that changes everything at random.</li>
-<li><a href="./media/index.html">Graphics, sound and video</a>: canvas, WebGL, WebGPU, Web Audio and video, all driven from Rust.</li>
+<li><a href="./media/index.html">Graphics, sound and video</a>: canvas, WebGL, WebGPU, Web Audio and video, all driven from Blood.</li>
 </ul>
 
 <h2>Measurements</h2>

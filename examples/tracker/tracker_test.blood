@@ -1,0 +1,170 @@
+namespace tracker
+
+fn occurrences(text: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let k: u64 = 0
+        while k < needle.len() && text[at + k] == needle[k] {
+            k += 1
+        }
+        if k == needle.len() {
+            n += 1
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    n
+}
+
+/// What is between `open` and the next `close`, the first time.
+fn between(text: str, open: str, close: str) -> str {
+    let start = (text.find(open) ?? 0) + open.len()
+    let rest = text[start..text.len()].clone()
+    let end = rest.find(close) ?? 0
+    rest[0..end].clone()
+}
+
+test "the address chooses how many issues there are" {
+    assert count_in("") == 20_000
+    assert count_in("?n=3000") == 3000
+    assert count_in("?a=1&n=50000&b=2") == 50_000
+    assert count_in("?n=0") == 20_000
+    assert count_in("?n=x&n=12") == 12
+    assert count_in("?m=5") == 20_000
+}
+
+test "the tracker lists, filters, sorts, edits and shows a board" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx, 3000)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<div class=\"app\"><header class=\"top\"><h1>Tracker <small>super-crunch-ui</small></h1><input id=\"search\" placeholder=\"Search issues\" type=\"search\" .value=\"\"></input><span id=\"count\">")
+        assert page.contains("<span id=\"count\">3,000 of 3,000 issues, 15,475 points</span>")
+        assert occurrences(page, "<td class=\"id\">") == 100
+        assert page.contains("<span id=\"page\">Page 1 of 30</span>")
+        assert page.contains("<button disabled=\"\" id=\"prev\">Previous</button>")
+        assert page.contains("<button id=\"next\">Next</button>")
+        assert page.contains("<th aria-sort=\"descending\"><button class=\"sort\" data-sort=\"updated\">Updated</button></th>")
+        assert page.contains("<th aria-sort=\"none\"><button class=\"sort\" data-sort=\"title\">Title</button></th>")
+        assert occurrences(page, "<option value=") == 4 + 1 + 24 + 1
+        assert !page.contains("id=\"details\"")
+
+        scui.fire(mut m, mut cx, "next", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<span id=\"page\">Page 2 of 30</span>")
+        assert page.contains("<button id=\"prev\">Previous</button>")
+        assert occurrences(page, "<td class=\"id\">") == 100
+
+        // Searching narrows the list and goes back to the first page.
+        cx.event.value = "Login"
+        scui.fire(mut m, mut cx, "search", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        let found = m.matched.value.order.len()
+        assert found > 0 && found < 3000
+        assert page.contains("<span id=\"page\">Page 1 of ${(found + 99) / 100}</span>")
+        let shown = occurrences(page, "<span class=\"t\">")
+        assert shown == (if found < 100 { found } else { 100 })
+        assert occurrences(page, "login") >= shown
+        for index in m.matched.value.order {
+            assert m.issues.value[index].title_lc.contains("login")
+        }
+
+        // A status: the facets still say what each status would add.
+        scui.send(mut m, mut cx, .ToggleStatus(2)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<button aria-pressed=\"true\" class=\"facet\"><span class=\"dot s2\"></span><span class=\"name\">In progress</span>")
+        let facets = m.matched.value.facets
+        assert facets[2] == m.matched.value.order.len()
+        assert facets[0] + facets[1] + facets[2] + facets[3] + facets[4] == found
+        assert occurrences(page, "<span class=\"status s2\">In progress</span>") == occurrences(page, "<td class=\"id\">")
+
+        scui.fire(mut m, mut cx, "reset", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<span id=\"count\">3,000 of 3,000 issues, 15,475 points</span>")
+
+        // Sorted by title, both ways.
+        scui.send(mut m, mut cx, .SortBy(COL_TITLE)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<th aria-sort=\"ascending\"><button class=\"sort\" data-sort=\"title\">Title</button></th>")
+        let first = m.matched.value.order[0]
+        assert between(page, "<span class=\"t\">", "</span>") == m.issues.value[first].title
+        scui.send(mut m, mut cx, .SortBy(COL_TITLE)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<th aria-sort=\"descending\"><button class=\"sort\" data-sort=\"title\">Title</button></th>")
+        scui.fire(mut m, mut cx, "reset", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+
+        // The details panel shows the selected issue, and edits it.
+        let chosen = m.matched.value.order[4].to_u64()
+        let id = m.issues.value[chosen].id
+        scui.send(mut m, mut cx, .Select(id)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<div class=\"app open\">")
+        assert page.contains("<aside id=\"details\"><header><span class=\"id\">TRK-${id}</span><button aria-label=\"Close\" id=\"close\">×</button></header>")
+        assert occurrences(page, "<tr class=\"selected\">") == 1
+        assert page.contains("<tr class=\"selected\"><td class=\"id\">TRK-${id}</td>")
+        assert page.contains("<p class=\"description\">${description(m.issues.value[chosen])}</p>")
+        assert occurrences(page, "<time>") == m.issues.value[chosen].comments.to_u64()
+
+        cx.event.value = "Renamed by the test"
+        scui.fire(mut m, mut cx, "title", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert m.issues.value[chosen].title == "Renamed by the test"
+        assert m.issues.value[chosen].title_lc == "renamed by the test"
+        assert page.contains("<td class=\"id\">TRK-${id}</td><td class=\"title\"><span class=\"t\">Renamed by the test</span>")
+
+        cx.event.value = "4"
+        scui.fire(mut m, mut cx, "d-status", "change") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.issues.value[chosen].status == DONE
+        let before = m.issues.value[chosen].labels
+        scui.send(mut m, mut cx, .ToggleLabel(7)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.issues.value[chosen].labels == before ^ 128
+        let page = scui.html(cx)
+        let row = between(page, "<td class=\"id\">TRK-${id}</td>", "</tr>")
+        assert row.contains("<span class=\"label l7\">security</span>") == ((before & 128) == 0)
+        assert row.contains("<span class=\"status s4\">Done</span>")
+
+        // Another issue: the panel stays and shows the other one.
+        let other = m.matched.value.order[7].to_u64()
+        let other_id = m.issues.value[other].id
+        scui.send(mut m, mut cx, .Select(other_id)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<aside id=\"details\"><header><span class=\"id\">TRK-${other_id}</span>")
+        assert occurrences(page, "<tr class=\"selected\">") == 1
+        scui.fire(mut m, mut cx, "close", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<div class=\"app\">")
+        assert !page.contains("id=\"details\"")
+
+        // The board groups the same issues by status.
+        scui.fire(mut m, mut cx, "view-board", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert !page.contains("id=\"issues\"")
+        assert occurrences(page, "<section class=\"col\">") == 5
+        assert occurrences(page, "<li class=\"card\">") == 125
+        let total: u32 = 0
+        for column in m.columns.value {
+            total += column.count
+        }
+        assert total == 3000
+
+        // Updates from the server change what is shown, in both views.
+        scui.fire(mut m, mut cx, "tick", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.now.value == NOW + 1
+        scui.fire(mut m, mut cx, "view-list", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert occurrences(page, "<td class=\"when\">just now</td>") == 100
+        scui.fire(mut m, mut cx, "tick", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert occurrences(page, "<td class=\"when\">just now</td>") == 100
+        assert m.issues.value[m.matched.value.order[0]].updated == NOW + 2
+
+        cx.event.value = "export"
+        scui.fire(mut m, mut cx, "search", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.fire(mut m, mut cx, "bulk", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert occurrences(page, "<span class=\"status s4\">Done</span>") == occurrences(page, "<td class=\"id\">")
+        scui.fire(mut m, mut cx, "reload", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.issues.value == generate(3000)
+    }
+}

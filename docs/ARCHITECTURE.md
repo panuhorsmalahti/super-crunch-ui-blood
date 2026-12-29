@@ -31,7 +31,22 @@ operations hold only their lengths, in UTF-16 units. JS decodes the text once an
 takes substrings, which engines do without copying. [PROTOCOL.md](PROTOCOL.md)
 has the details.
 
-## State (`runtime.rs`, `signal.rs`)
+## An app (`host.blood`, an app's `glue.blood`)
+
+Blood stores no closures and has no shared ownership, so the framework cannot
+keep a handler or a computation as a function that holds on to some state. An
+app is therefore three types: a `Model` with all of its state, a `Msg` enum of
+what can happen, and a `Part` enum of what can change on screen. Wherever
+another framework takes a function, this one takes a value of one of the two
+enums and hands it back later: a message to `update`, a part to `render`. A
+variant can carry what a closure would have captured, such as the id of a row.
+
+The model and the framework's own state, `Cx`, are kept in one box between calls
+from JS. Each exported function takes them out, runs, and puts them back.
+Exports cannot be generic, and Blood has no macros, so every app has the same
+few lines per export in its `glue.blood`, with its own type names.
+
+## State (`runtime.blood`, `graph.blood`, `signal.blood`)
 
 Signals, memos and effects form a graph. A write marks what depends on it: direct
 dependents as dirty, indirect ones as "check". When the batch ends, effects run
@@ -39,41 +54,49 @@ in order; one marked "check" first asks its sources whether they really changed.
 So a memo that computes the same value again stops the update there, and nothing
 runs twice or sees a mixture of old and new state.
 
-Everything lives in one array of slots. Handles such as `Signal<T>` are an index
-and a version, so they are `Copy` and can be moved into any closure. Using one
-whose component is gone panics with a message instead of reading something else.
+The value of a signal or memo is a field of the model. What the framework keeps
+is a node that others subscribe to, in one array of slots. `signal.value` reads
+without subscribing, and `signal.get(mut cx)` or `signal.read(mut cx)` subscribe
+the part being evaluated. State that belongs to one view and not to the model,
+such as whether one box of a grid is lit, is an `Atom`: an index and a version,
+which a part or a message can carry. Using one whose view is gone reads nothing.
 
 Slots also form a tree of ownership. An effect owns what is created while it runs,
-and frees it before it runs again. List items and `show` branches are owners too.
-Handlers, timers, callbacks and async tasks run on behalf of the owner that
-created them, so removing a component stops its timers, cancels its tasks and
-aborts its requests.
+and frees it before it runs again. List items and slots are owners too.
+Handlers, timers, callbacks and waits for promises belong to the owner that
+created them, so removing a part of the page stops its timers, cancels its
+waits and aborts its requests. `scui.Task` is an owner that the app starts and
+cancels by hand, for work that a newer request replaces.
 
-## Views (`template.rs`, `view.rs`, `each.rs`, the macro)
+## Views (`build.blood`, `bind.blood`, `each.blood`)
 
-`view!` splits markup into a static part and the places that can change. The
-static part becomes a template that JS builds once and then copies with
-`cloneNode`, the fastest way to create elements. Places that change get
-consecutive node ids, in document order, so one operation creates and names any
-number of nodes.
+A view is built by calls, in document order: `cx.open("button")`, its static
+attributes, what is bound to it, its children, `cx.close()`. A view also has a
+number. The first time that a view with a given number is built, the calls
+record its static part as a template, which JS builds once and from then on
+copies with `cloneNode`, the fastest way to create elements. Later, the same
+calls only hand out node ids and record what is bound. So a view with the same
+number has to make the same calls every time; what varies goes into a slot or
+a list. Places that change get consecutive node ids, in document order, so one
+operation creates and names any number of nodes.
 
-A `{value}` in the markup is an empty text node. It shows text itself, or marks
-the position before which other content is inserted. No comment nodes or wrapper
-elements are needed.
+A `cx.bind_text(part)` or a `cx.hole()` in the markup is an empty text node. It
+shows text itself, or marks the position before which other content is inserted.
+No comment nodes or wrapper elements are needed.
 
-All text and attribute values of one `view!` share one effect. When a signal
+All text and attribute values of one view share one effect. When a signal
 that any of them reads changes, each is evaluated again and compared with what
 it wrote last, and only those that differ are written. One effect per view, not
 one per value, makes a view cheaper to create and to remove, which is what long
 lists consist of. The price is that the other values of the same view are
-evaluated again as well, so an expensive computation belongs in a `memo`.
-Whatever produces structure has an effect of its own: a child view, `show`, a
+evaluated again as well, so an expensive computation belongs in a memo.
+Whatever produces structure has an effect of its own: a child view, a slot, a
 list. So has a form control.
 
-`each` keeps list items by key. It skips what stayed in place at both ends, then
-finds the longest run of items already in order and moves only the others. An
-item's signal owns everything its view created, so removing an item frees all of
-it at once.
+`scui.each` keeps list items by key. It skips what stayed in place at both ends,
+then finds the longest run of items already in order and moves only the others. An
+item's row owns everything its view created, so removing an item frees all of
+it at once. A row is built again when the stamp given with its key changes.
 
 Form controls are controlled by state: after each edit, the property is written
 again from the signal. If a handler rejects a character, it disappears.
@@ -92,53 +115,70 @@ that the first screen is built twice.
 
 For a first screen with tens of thousands of elements that price is too high:
 the browser is busy with the prerendered page while the app could already run.
-Such an app turns prerendering off in its `Cargo.toml`, as `examples/grid` does,
+Such an app turns prerendering off in its `package.blood`, as `examples/grid` does,
 and the build points it out when a first screen is large:
 
-```toml
-[package.metadata.super-crunch-ui]
-prerender = false
+```blood
+// super-crunch-ui: prerender = false
 ```
 
 Apps that need data from the browser get an "Unavailable" error while
 prerendering, and usually show the same as while loading.
 
-## The verifier (`mirror.rs`, `js/verify.js`)
+## The verifier (`mirror.blood`, `js/verify.js`)
 
-With the `verify` feature, every batch is also interpreted inside wasm, by code
+In a development build, every batch is also interpreted inside wasm, by code
 that shares nothing with the JS that changes the DOM. After each batch, both
 documents are compared: structure, node identity, text, attributes, properties,
 styles, handlers. A difference means a bug in one of the two, or that other
 code changed the page. For the latter there is a `MutationObserver` as well.
+A production build is the same module with one byte changed and the mirror
+then removed by the optimiser, so both builds come from one compilation.
+
+Native tests use the same mirror: `scui.boot`, `scui.fire` and `scui.html` run an
+app without a browser and print its document.
 
 `opaque` on an element says that its contents belong to someone else, such as a
 map or an editor widget.
 
-## Browser APIs (`js.rs`, `js/bridge.js`, `web/`)
+## Browser APIs (`js.blood`, `js/bridge.js`, `web*.blood`)
 
-JS objects stay in a table in JS, and Rust holds an index. Dropping the last clone
-frees the entry. There are ten primitive operations, such as get, set, call and
-construct, which together reach everything that JS can. Exceptions become `Err`.
+JS objects stay in a table in JS, and Blood holds an index. Blood has no
+destructors, so an entry is not freed when its last copy goes away: a handle
+lives until the end of the batch it was made in, unless the app keeps it.
+`scui.js.keep` ties it to the current owner, and `hold` and `release` are for
+doing it by hand. There are ten primitive operations, such as get, set, call and
+construct, which together reach everything that JS can. Exceptions become
+failures: a call `fails { scui.js.Error }`.
 
-Calls run immediately by default. Inside `queued(|| ..)`, calls whose result is
-not needed join the current batch, in order with the DOM operations around them.
+Calls run immediately by default. While `cx.queueing` is set, calls whose result
+is not needed join the current batch, in order with the DOM operations around them.
 
-Promises are futures, run by an executor that is part of the runtime. Tasks run in
-the microtask of the promise that wakes them, so awaiting adds no delay.
+A call comes in two kinds. During `scui.js.call(mut m, mut cx, ..)` JS may call
+the app back, for example from `dispatchEvent`: the call puts the model back
+into its box first, and that costs about 0.4 microseconds. `scui.js.call_leaf(mut
+cx, ..)` leaves the model where it is, and costs what the crossing costs. A call
+back into the app during a leaf call is refused and logged.
 
-`crates/super-crunch-ui-api` is generated from the WebIDL of all web standards. Every
-method is a thin wrapper over the primitives, and the linker drops unused ones.
+A callback is a message: `scui.js.callback(mut cx, msg)` gives JS a function, and
+calling it delivers `msg`, with the arguments readable through `cx`. Promises are
+awaited the same way, with `scui.js.wait(mut cx, promise, done, failed)`: there is
+no `async`, and an operation of several steps is a message per step. The
+messages arrive in the microtask of the promise, so waiting adds no delay.
 
-Workers instantiate the same module with a memory of their own and start at a
-given function. They exchange messages, or use `SharedBytes` for shared memory.
-Threads that share the whole Rust heap would need a nightly compiler and a
-rebuilt standard library, so they are not offered.
+`pkg/scui_api` is generated from the WebIDL of all web standards. Every method
+is a thin wrapper over the primitives, and only what an app reaches is built.
+
+Workers instantiate the same module with a memory of their own and start at an
+entry number that the app chooses. They exchange messages, or use `SharedBytes`
+for shared memory.
 
 ## Limits
 
 * Input during startup is lost until wasm runs.
 * If a batch fails to apply, the app stops: wasm and the DOM could no longer be
   trusted to agree.
-* A panic ends the app, as `panic = "abort"` keeps the module small.
+* A failed assertion, an overflow or an index out of range ends the app: Blood
+  traps, and there is no unwinding.
 * Search engines and link previews see the prerendered first screen, not other
   routes. There is no server rendering per request.

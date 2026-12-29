@@ -1,0 +1,10 @@
+/// A wall of boxes that keep switching between red and green.
+// The first screen is 90,000 elements: too large to be worth sending as HTML.
+// super-crunch-ui: prerender = false
+Package {
+    name: "grid"
+    version: "0.1.0"
+    entry: "grid.ww_start"
+    deps: [Dep { name: "scui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["ww_*"] }
+}

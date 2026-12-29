@@ -1,0 +1,94 @@
+// What the browser tests drive. Each section covers one area, and keeps its
+// state, messages and parts to itself: `basic.blood` has the first seven,
+// `bridge.blood` the checks of the JS bridge and of `scui.web`, and
+// `elements.blood` every HTML element.
+namespace testapp
+
+// Every view function has its own template number.
+const T_APP: u32 = 0
+const T_INPUTS: u32 = 1
+const T_FOCUS: u32 = 2
+const T_FIELD: u32 = 3
+const T_STRINGS: u32 = 4
+const T_FRAGMENTS: u32 = 5
+const T_ITEM: u32 = 6
+const T_EVEN: u32 = 7
+const T_EVENTS: u32 = 8
+const T_TIMERS: u32 = 9
+const T_RUNNING: u32 = 10
+const T_STYLES: u32 = 11
+const T_ELEMENTS: u32 = 12
+const T_SHAPE: u32 = 13
+
+// The elements that `cx.mark` remembers.
+const E_FIELD: u32 = 0
+
+@derive(std.Default)
+pub struct Model {
+    pub basic: Basic
+    pub checks: Checks
+    pub elements: Elements
+}
+
+@derive(Copy)
+pub enum Msg {
+    Basic(BasicMsg)
+    Check(CheckMsg)
+    Element(ElementMsg)
+}
+
+@derive(Copy)
+pub enum Part {
+    Basic(BasicPart)
+    Check(CheckPart)
+    Element(ElementPart)
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    Model {
+        basic: basic_init(mut cx)
+        checks: checks_init(mut cx)
+        elements: elements_init(mut cx)
+    }
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Basic(basic) => basic_update(mut m, mut cx, basic)
+        .Check(check) => checks_update(mut m, mut cx, check)
+        .Element(element) => elements_update(mut m, mut cx, element)
+    }
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        cx.fragment(T_APP)
+        let _ = cx.hole()
+        inputs(mut m, mut cx)
+        let _ = cx.hole()
+        focus(mut m, mut cx)
+        let _ = cx.hole()
+        strings(mut m, mut cx)
+        let _ = cx.hole()
+        fragments(mut m, mut cx)
+        let _ = cx.hole()
+        events(mut m, mut cx)
+        let _ = cx.hole()
+        timers(mut m, mut cx)
+        let _ = cx.hole()
+        styles(mut m, mut cx)
+        let _ = cx.hole()
+        checks(mut m, mut cx)
+        let _ = cx.hole()
+        elements(mut m, mut cx)
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Basic(basic) => basic_render(mut m, mut cx, basic)
+            .Check(check) => checks_render(mut m, mut cx, check)
+            .Element(element) => elements_render(mut m, mut cx, element)
+        }
+    }
+}

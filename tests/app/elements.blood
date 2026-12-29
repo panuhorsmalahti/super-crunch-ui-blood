@@ -1,0 +1,165 @@
+// The element index of the HTML standard, obsolete ones included. Every
+// element gets a dynamic attribute, and those with content a reactive child.
+namespace testapp
+
+pub const COUNT: u64 = 139
+
+/// Elements that have no content.
+const VOID: [str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
+
+const WITH_CONTENT: [str; 126] = [
+    "a", "abbr", "address", "article", "aside", "audio", "b", "bdi", "bdo", "blockquote", "body", "button",
+    "canvas", "caption", "cite", "code", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog",
+    "div", "dl", "dt", "em", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hgroup", "html", "i", "iframe", "ins", "kbd", "label", "legend", "li", "main",
+    "map", "mark", "menu", "meter", "nav", "noscript", "object", "ol", "optgroup", "option", "output", "p",
+    "picture", "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "search", "section", "select",
+    "slot", "small", "span", "strong", "style", "sub", "summary", "sup", "table", "tbody", "td", "template",
+    "textarea", "tfoot", "th", "thead", "time", "title", "tr", "u", "ul", "var", "video",
+    // Obsolete.
+    "acronym", "applet", "basefont", "bgsound", "big", "center", "dir", "font", "frame", "frameset", "image",
+    "keygen", "listing", "marquee", "menuitem", "multicol", "nobr", "noembed", "noframes", "param", "plaintext",
+    "rb", "rtc", "spacer", "strike", "tt", "xmp",
+]
+
+@derive(std.Default)
+pub struct Elements {
+    pub n: scui.Signal<u32>
+}
+
+@derive(Copy)
+pub enum ElementMsg {
+    Bump
+}
+
+@derive(Copy)
+pub enum ElementPart {
+    /// The number: an attribute of every element, and text.
+    N
+    /// The content of the elements that have some.
+    Text
+    Rotate
+}
+
+pub fn elements_init(mut cx: scui.Cx<Msg, Part>) -> Elements {
+    Elements { n: cx.signal(0) }
+}
+
+pub fn elements_update(mut m: Model, mut cx: scui.Cx<Msg, Part>, msg: ElementMsg) {
+    match msg {
+        .Bump => {
+            let n = m.elements.n.value + 1
+            m.elements.n.set(mut cx, n)
+        }
+    }
+}
+
+fn elements(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_ELEMENTS)
+    cx.open("section")
+    cx.attr("id", "elements")
+    cx.set_attr_u64("data-count", COUNT)
+    cx.open("button")
+    cx.attr("id", "bump")
+    cx.on("click", .Element(.Bump))
+    cx.text("bump")
+    cx.close()
+    for tag in VOID {
+        cx.open("div")
+        cx.open(tag)
+        cx.attr("data-tag", tag)
+        cx.bind_attr("title", .Element(.N))
+        cx.close()
+        cx.close()
+    }
+    for tag in WITH_CONTENT {
+        cx.open("div")
+        cx.open(tag)
+        cx.attr("data-tag", tag)
+        cx.bind_attr("title", .Element(.N))
+        cx.bind_text(.Element(.Text))
+        cx.close()
+        cx.close()
+    }
+    cx.open("my-element")
+    cx.attr("data-tag", "my-element")
+    cx.bind_attr("title", .Element(.N))
+    cx.bind_text(.Element(.Text))
+    cx.close()
+    cx.open("svg")
+    cx.attr("viewBox", "0 0 10 10")
+    cx.attr("width", "20")
+    cx.open("defs")
+    cx.open("linearGradient")
+    cx.attr("id", "grad")
+    cx.open("stop")
+    cx.attr("offset", "0")
+    cx.attr("stop-color", "red")
+    cx.close()
+    cx.close()
+    cx.close()
+    cx.open("g")
+    cx.bind_attr("transform", .Element(.Rotate))
+    let _ = cx.hole()
+    shape(mut m, mut cx)
+    cx.close()
+    cx.open("title")
+    cx.text("in svg")
+    cx.close()
+    cx.open("a")
+    cx.attr("href", "#x")
+    cx.open("text")
+    cx.bind_text(.Element(.Text))
+    cx.close()
+    cx.close()
+    cx.open("foreignObject")
+    cx.attr("width", "5")
+    cx.attr("height", "5")
+    cx.open("p")
+    cx.bind_attr("title", .Element(.N))
+    cx.text("html again")
+    cx.close()
+    cx.close()
+    cx.close()
+    cx.open("math")
+    cx.open("mfrac")
+    cx.open("mi")
+    cx.bind_text(.Element(.N))
+    cx.close()
+    cx.open("mn")
+    cx.text("2")
+    cx.close()
+    cx.close()
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// A root element that only exists in SVG picks the right namespace by itself.
+fn shape(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_SHAPE)
+    cx.open("circle")
+    cx.attr("cx", "5")
+    cx.attr("cy", "5")
+    cx.attr("fill", "url(#grad)")
+    cx.bind_attr("r", .Element(.N))
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+pub fn elements_render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: ElementPart) {
+    match part {
+        .N => {
+            let n = m.elements.n.read(mut cx)
+            cx.put_u64(n.to_u64())
+        }
+        .Text => {
+            let n = m.elements.n.read(mut cx)
+            cx.put("/* ${n} */")
+        }
+        .Rotate => {
+            let n = m.elements.n.read(mut cx)
+            cx.put("rotate(${n})")
+        }
+    }
+}

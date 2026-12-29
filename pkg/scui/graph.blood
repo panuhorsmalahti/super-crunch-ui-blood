@@ -1,0 +1,276 @@
+// Running what the graph holds: the part of the runtime that calls the app.
+//
+// An app is a model, a `view` that builds its DOM once, and a `render` that
+// evaluates one dynamic part of it: an attribute, a piece of text, the
+// contents of a hole, a memo. The runtime keeps the parts and asks for them
+// again when something they read has changed.
+namespace scui
+
+pub trait App<M, P> {
+    /// Build the app's root view.
+    fn view(mut m: Self, mut cx: Cx<M, P>)
+    /// Evaluate `part`. For a binding this ends in `cx.put(..)`, for a slot in
+    /// building views, for a memo in `memo.put(mut cx, ..)`.
+    fn render(mut m: Self, mut cx: Cx<M, P>, part: P)
+}
+
+/// Finish the view that `cx.view` started: evaluate its bindings, and leave
+/// it where it belongs.
+pub fn end<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>) {
+    let first = cx.b.first
+    let view = cx.finish_view()
+    cx.b = cx.builders.pop() ?? Builder {}
+    // One effect for all of a view's bindings: creating a view takes one
+    // reactive node, not one per binding.
+    if first != NIL {
+        let id = cx.create(K_VIEW, DIRTY, first, 0)
+        refresh(mut m, mut cx, id)
+    }
+    cx.place_view(view)
+}
+
+/// Bring a memo or effect up to date.
+pub fn refresh<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32) {
+    let state = cx.nodes[id].state
+    if state == CLEAN { return }
+    if state == CHECK {
+        // Refresh upstream memos; one that changed marks this node dirty.
+        let link = cx.nodes[id].source
+        while link != NIL {
+            let l = cx.links[link]
+            if cx.nodes[l.source].kind == K_MEMO {
+                refresh(mut m, mut cx, l.source)
+                if cx.nodes[id].state == DIRTY { break }
+            }
+            link = l.next_source
+        }
+    }
+    let dirty = cx.nodes[id].state == DIRTY
+    cx.nodes[id].state = CLEAN
+    if !dirty { return }
+    let n = cx.nodes[id]
+    match n.kind {
+        K_MEMO => {
+            let part = cx.parts[n.a].clone()
+            cx.dispose_children(id)
+            let saved = cx.observe_begin(id)
+            let outer = cx.memo_changed
+            cx.memo_changed = false
+            App.render(mut m, mut cx, part)
+            let changed = cx.memo_changed
+            cx.memo_changed = outer
+            cx.observe_end(id, n.version, saved)
+            if changed && cx.alive(id, n.version) { cx.promote_subs(id) }
+        }
+        K_EFFECT => {
+            let part = cx.parts[n.a].clone()
+            cx.dispose_children(id)
+            let saved = cx.observe_begin(id)
+            App.render(mut m, mut cx, part)
+            cx.observe_end(id, n.version, saved)
+        }
+        K_VIEW => {
+            cx.dispose_children(id)
+            let saved = cx.observe_begin(id)
+            let outer = cx.cur_bind
+            let i = n.a
+            while i != NIL {
+                let next = cx.binds[i].next
+                cx.cur_bind = i
+                let part = cx.bind_parts[i].clone()
+                App.render(mut m, mut cx, part)
+                if !cx.alive(id, n.version) { break }
+                i = next
+            }
+            cx.cur_bind = outer
+            cx.observe_end(id, n.version, saved)
+        }
+        K_SLOT => run_slot(mut m, mut cx, id)
+        _ => {}
+    }
+}
+
+/// Build the contents of a slot again, and put them in place of the old ones.
+fn run_slot<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32) {
+    let n = cx.nodes[id]
+    let c = n.b
+    let part = cx.parts[n.a].clone()
+    // What a plain slot built belongs to the run that built it. A keyed one
+    // decides in `cx.same`, and the rows of a list stay.
+    if cx.contents[c].mode == CONTENT_PLAIN { cx.dispose_children(id) }
+    cx.contents[c].kept = false
+    let saved = cx.observe_begin(id)
+    let outer_content = cx.cur_content
+    cx.cur_content = c
+    // Views finished in here are not children of the view that holds the slot.
+    cx.builders.push(cx.b)
+    cx.b = Builder {}
+    let mark = cx.result.len()
+
+    App.render(mut m, mut cx, part)
+
+    cx.b = cx.builders.pop() ?? Builder {}
+    cx.cur_content = outer_content
+    cx.observe_end(id, n.version, saved)
+    if !cx.alive(id, n.version) {
+        cx.result.truncate(mark)
+        return
+    }
+    if cx.contents[c].mode != CONTENT_EACH && !cx.contents[c].kept {
+        let anchor = cx.contents[c].anchor
+        let old = cx.contents[c].views.len()
+        for i in 0..old {
+            let view = cx.contents[c].views[i]
+            cx.remove_view(view)
+        }
+        cx.contents[c].views.clear()
+        let i = mark
+        while i < cx.result.len() {
+            let view = cx.result[i]
+            cx.insert_view(view, anchor)
+            cx.contents[c].views.push(view)
+            i += 1
+        }
+    }
+    cx.result.truncate(mark)
+}
+
+/// Insert for the first time.
+pub fn Cx.insert_view<M, P>(mut cx: Cx<M, P>, view: View, before: u32) {
+    cx.ops.push(OP_INSERT)
+    cx.ops.push(if view.fragment == NIL { view.first } else { view.fragment })
+    cx.emit_node(before)
+}
+
+pub fn Cx.relocate_view<M, P>(mut cx: Cx<M, P>, view: View, before: u32) {
+    if view.fragment == NIL {
+        cx.ops.push(OP_INSERT)
+        cx.ops.push(view.first)
+    } else {
+        cx.ops.push(OP_MOVE_RANGE)
+        cx.ops.push(view.first)
+        cx.ops.push(view.last)
+    }
+    cx.emit_node(before)
+}
+
+pub fn Cx.remove_view<M, P>(mut cx: Cx<M, P>, view: View) {
+    if view.fragment == NIL {
+        cx.ops.push(OP_REMOVE)
+        cx.ops.push(view.first)
+    } else {
+        cx.ops.push(OP_REMOVE_RANGE)
+        cx.ops.push(view.first)
+        cx.ops.push(view.last)
+    }
+}
+
+/// A `{hole}` whose contents depend on state: `render` is asked for `part` now
+/// and whenever something it read has changed, and what it builds replaces
+/// what the hole held.
+///
+/// * Views built there are the contents, zero or more of them.
+/// * `if cx.same(key) { return }` first keeps the contents while `key` stays
+///   the same: `show` and `show_or` of the Rust version.
+/// * `scui.each` makes it a keyed list.
+pub fn slot<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, move part: P) {
+    let anchor = cx.hole()
+    let p = cx.keep_part(move part)
+    let c = cx.keep_content(anchor, cx.b.tpl, cx.b.hole_index)
+    if anchor >= PROVISIONAL { cx.fix_contents.push(c) }
+    let id = cx.create(K_SLOT, DIRTY, p, c)
+    refresh(mut m, mut cx, id)
+}
+
+/// In a slot: true if `key` is what it was when the contents were built, so
+/// that they can stay. Otherwise the slot builds new ones, and nothing it
+/// reads from here on makes it run again.
+pub fn Cx.same<M, P>(mut cx: Cx<M, P>, key: i64) -> bool {
+    let c = cx.cur_content
+    let id = cx.owner
+    if cx.contents[c].key is .Int(old) && old == key {
+        cx.contents[c].kept = true
+        return true
+    }
+    cx.contents[c].key = Val.Int(key)
+    cx.contents[c].mode = CONTENT_KEYED
+    cx.dispose_children(id)
+    cx.untrack()
+    false
+}
+
+/// `same` for a condition.
+pub fn Cx.same_bool<M, P>(mut cx: Cx<M, P>, key: bool) -> bool {
+    cx.same(if key { 1 } else { 0 })
+}
+
+/// Run `render` for `part` now, and again whenever something it read has changed.
+pub fn effect<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, move part: P) {
+    let p = cx.keep_part(move part)
+    let id = cx.create(K_EFFECT, DIRTY, p, 0)
+    refresh(mut m, mut cx, id)
+}
+
+/// `value` or `checked` of a form control, written after the element's
+/// children: a `<select>` needs its options first. The state in wasm decides
+/// what the control shows: the property is written again after each edit, so
+/// an edit that `update` did not accept is undone.
+///
+/// `event` is what the app listens to, "input" or "change", so that it sees
+/// the user's edit first; `msg` is sent to `update` when it happens.
+pub fn control<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, property: str, move part: P, event: str, move msg: M) {
+    let kept = cx.keep_msg(move msg)
+    control_with(mut m, mut cx, property, move part, event, kept)
+}
+
+/// A control that shows state and ignores edits.
+pub fn control_only<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, property: str, move part: P) {
+    control_with(mut m, mut cx, property, move part, "input", NIL)
+}
+
+fn control_with<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, property: str, move part: P, event: str, msg: u32) {
+    let n = cx.named(property, TARGET_PROP)
+    let node = cx.node()
+    let edited = cx.create(K_SIGNAL, CLEAN, 0, 0)
+    // Not with the rest of the view: this one also runs after every edit.
+    let bind = Bind { node, name: n.name, target: TARGET_PROP, preset: true, edited, next: NIL }
+    let i = cx.keep_bind(bind, move part)
+    if node >= PROVISIONAL { cx.fix_binds.push(i) }
+    let id = cx.create(K_VIEW, DIRTY, i, 0)
+    refresh(mut m, mut cx, id)
+    let e = cx.named(event, TARGET_EVENT)
+    let handler = cx.add_handler(msg, edited)
+    cx.ops.push(OP_LISTEN)
+    cx.emit_node(node)
+    cx.ops.push(e.name)
+    cx.ops.push(handler)
+}
+
+/// Run queued effects until none are left.
+pub fn flush<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>) {
+    let rounds: u32 = 0
+    loop {
+        if cx.queue.is_empty() { break }
+        let queue = std.mem.take(mut cx.queue)
+        rounds += 1
+        // Effects keep triggering each other.
+        assert rounds < 1000
+        // Owners first: re-running one disposes the effects it owns.
+        let sorted = true
+        for i in 1..queue.len() {
+            if queue[i].seq < queue[i - 1].seq {
+                sorted = false
+                break
+            }
+        }
+        if !sorted {
+            queue.sort_by { a, b => a.seq.cmp(b.seq) }
+        }
+        for i in 0..queue.len() {
+            let q = queue[i]
+            if cx.alive(q.id, q.version) { refresh(mut m, mut cx, q.id) }
+        }
+        queue.clear()
+        if cx.queue.is_empty() { cx.queue = queue } // keep the allocation
+    }
+}

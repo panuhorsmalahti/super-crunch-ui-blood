@@ -1,0 +1,667 @@
+// Building views.
+//
+// A view is described by calls: `cx.view(ID)`, `cx.open("li")`,
+// `cx.attr("class", "todo")`, `cx.text("hello")`, `cx.close()`, ...,
+// `scui.end(mut m, mut cx)`. The first time a view is built, the calls that
+// describe structure are recorded as a template, which JS from then on clones
+// in one go; after that they do nothing at all. The calls that bind something
+// (a listener, a class that depends on state, a `{hole}`) run every time, and
+// find their node by counting: bound nodes get ids `base`, `base + 1`, ... in
+// document order.
+//
+// So a view function must make the same calls in the same order every time,
+// and bind an element before it opens the element's children. Both are checked
+// while the template is recorded and when a view ends.
+namespace scui
+
+pub const TARGET_ATTR: u8 = 0
+/// `aria-*`: booleans are spelled out.
+pub const TARGET_ARIA: u8 = 1
+pub const TARGET_PROP: u8 = 2
+pub const TARGET_CLASS: u8 = 3
+/// The element has no other classes, so the attribute can simply be written.
+/// Browsers are much slower at changing a list of classes.
+pub const TARGET_ONLY_CLASS: u8 = 4
+pub const TARGET_STYLE: u8 = 5
+/// The text of a hole.
+pub const TARGET_TEXT: u8 = 6
+pub const TARGET_EVENT: u8 = 7
+
+/// How many nodes one view can bind.
+const PROVISIONAL_SPAN: u32 = 65_536
+
+/// SVG elements whose name does not also exist in HTML, so that a view can
+/// be part of a drawing.
+const SVG_ONLY: [str; 26] = [
+    "svg", "g", "path", "circle", "rect", "line", "polyline", "polygon", "ellipse", "text", "tspan", "textPath",
+    "defs", "use", "symbol", "marker", "mask", "pattern", "clipPath", "linearGradient", "radialGradient", "stop",
+    "filter", "foreignObject", "animate", "animateTransform",
+]
+
+fn svg_only(tag: str) -> bool {
+    for name in SVG_ONLY {
+        if name == tag { return true }
+    }
+    false
+}
+
+fn has_class(list: str, name: str) -> bool {
+    for part in list.split_whitespace() {
+        if part == name { return true }
+    }
+    false
+}
+
+// ---- starting and ending ----------------------------------------------------------
+
+/// Start a view with one root element. `template` identifies the place in the
+/// code: every view function has its own number.
+pub fn Cx.view<M, P>(mut cx: Cx<M, P>, template: u32) {
+    cx.begin(template, false)
+}
+
+/// Start a view with several roots, or one whose nodes can change. They are
+/// kept between two markers, so that they can be found again.
+pub fn Cx.fragment<M, P>(mut cx: Cx<M, P>, template: u32) {
+    cx.begin(template, true)
+}
+
+fn Cx.begin<M, P>(mut cx: Cx<M, P>, t: u32, fragment: bool) {
+    while cx.templates.len() <= t {
+        cx.templates.push(Template {})
+    }
+    cx.builders.push(cx.b)
+    let b = Builder { active: true, fragment, tpl: t, els: cx.els.len().to_u32() }
+    if cx.templates[t].defined {
+        let bound = cx.templates[t].bound
+        b.base = if cx.templates[t].free.try_pop() is .Some(base) {
+            base
+        } else {
+            let base = cx.next_node
+            cx.next_node += bound
+            base
+        }
+        cx.ops.push(OP_CLONE)
+        cx.ops.push(t)
+        cx.ops.push(b.base)
+    } else {
+        // The number of bound nodes is not known yet, so they get stand-in ids.
+        cx.def_depth += 1
+        b.defining = true
+        b.base = PROVISIONAL + cx.def_depth * PROVISIONAL_SPAN
+        b.d_ops = cx.ops.len().to_u32()
+        b.d_strings = cx.strings.len().to_u32()
+        b.d_words = cx.def_words.len().to_u32()
+        b.d_text = cx.def_text.len().to_u32()
+        b.d_els = cx.def_els.len().to_u32()
+        b.d_fix_ops = cx.fix_ops.len().to_u32()
+        b.d_fix_binds = cx.fix_binds.len().to_u32()
+        b.d_fix_contents = cx.fix_contents.len().to_u32()
+        b.d_fix_refs = cx.fix_refs.len().to_u32()
+    }
+    b.block = cx.create(K_BLOCK, CLEAN, t, b.base)
+    cx.b = b
+    if fragment {
+        if b.defining {
+            cx.def_words.push(TMPL_FRAGMENT)
+            cx.def_words.push(TMPL_BIND)
+            cx.def_words.push(TMPL_HOLE)
+        }
+        cx.b.next = 2
+    }
+}
+
+/// Finish the view. What is left for the caller: `scui.end` in `graph.blood`,
+/// which also evaluates the bindings.
+pub fn Cx.finish_view<M, P>(mut cx: Cx<M, P>) -> View {
+    let b = cx.b
+    assert b.active
+    assert cx.els.len() == b.els
+    let last = b.base + b.next
+    if b.fragment {
+        cx.b.next += 1
+        if b.defining {
+            cx.def_words.push(TMPL_HOLE)
+            cx.def_words.push(TMPL_CLOSE)
+        }
+    }
+    if b.defining {
+        cx.finish_template()
+    } else {
+        // Built differently than when its template was recorded.
+        assert cx.b.next == cx.templates[b.tpl].bound
+    }
+    let base = cx.b.base
+    if b.fragment {
+        View { fragment: base, first: base + 1, last: base + (last - b.base) }
+    } else {
+        View { fragment: NIL, first: base, last: base }
+    }
+}
+
+/// Leave the finished view to its parent: in the hole the parent opened for
+/// it, or with whatever asked for a view to be built.
+pub fn Cx.place_view<M, P>(mut cx: Cx<M, P>, view: View) {
+    if cx.b.active && cx.b.hole != NIL {
+        cx.ops.push(OP_INSERT)
+        cx.ops.push(if view.fragment == NIL { view.first } else { view.fragment })
+        cx.emit_node(cx.b.hole)
+    } else {
+        // A view finished inside another needs a hole to go to.
+        assert !cx.b.active
+        cx.result.push(view)
+    }
+}
+
+/// The template is complete: give the view real node ids, and put the
+/// template's definition in front of everything the view has emitted so far.
+fn Cx.finish_template<M, P>(mut cx: Cx<M, P>) {
+    let b = cx.b
+    let t = b.tpl
+    let bound = b.next
+    let base = cx.next_node
+    cx.next_node += bound
+    let shift = b.base - base
+
+    let i = b.d_fix_ops
+    while i < cx.fix_ops.len() {
+        let at = cx.fix_ops[i]
+        cx.ops[at] -= shift
+        i += 1
+    }
+    cx.fix_ops.truncate(b.d_fix_ops.to_u64())
+    let i = b.d_fix_binds
+    while i < cx.fix_binds.len() {
+        let bind = cx.fix_binds[i]
+        cx.binds[bind].node -= shift
+        i += 1
+    }
+    cx.fix_binds.truncate(b.d_fix_binds.to_u64())
+    let i = b.d_fix_contents
+    while i < cx.fix_contents.len() {
+        let content = cx.fix_contents[i]
+        cx.contents[content].anchor -= shift
+        i += 1
+    }
+    cx.fix_contents.truncate(b.d_fix_contents.to_u64())
+    let i = b.d_fix_refs
+    while i < cx.fix_refs.len() {
+        let key = cx.fix_refs[i]
+        cx.refs[key] -= shift
+        i += 1
+    }
+    cx.fix_refs.truncate(b.d_fix_refs.to_u64())
+    if cx.focus_node >= b.base && cx.focus_node < b.base + PROVISIONAL_SPAN { cx.focus_node -= shift }
+    if cx.alive(b.block, cx.nodes[b.block].version) { cx.nodes[b.block].b = base }
+
+    // DEF_TEMPLATE, template, word count, words..., CLONE, template, base.
+    let words = cx.def_words.len().to_u32() - b.d_words
+    let added = words + 6
+    let old_len = cx.ops.len().to_u32()
+    for _ in 0..added {
+        cx.ops.push(0)
+    }
+    let i = old_len
+    while i > b.d_ops {
+        i -= 1
+        cx.ops[i + added] = cx.ops[i]
+    }
+    cx.ops[b.d_ops] = OP_DEF_TEMPLATE
+    cx.ops[b.d_ops + 1] = t
+    cx.ops[b.d_ops + 2] = words
+    for k in 0..words {
+        cx.ops[b.d_ops + 3 + k] = cx.def_words[b.d_words + k]
+    }
+    cx.ops[b.d_ops + 3 + words] = OP_CLONE
+    cx.ops[b.d_ops + 4 + words] = t
+    cx.ops[b.d_ops + 5 + words] = base
+    cx.def_words.truncate(b.d_words.to_u64())
+    // Ops of views that are still being recorded moved along.
+    let i: u64 = 0
+    while i < cx.fix_ops.len() {
+        if cx.fix_ops[i] >= b.d_ops { cx.fix_ops[i] += added }
+        i += 1
+    }
+
+    let text = cx.def_text.len() - b.d_text.to_u64()
+    if text > 0 {
+        let old_len = cx.strings.len()
+        cx.strings.resize(old_len + text, 0)
+        cx.strings.copy_within(b.d_strings.to_u64() + text, b.d_strings.to_u64(), old_len - b.d_strings.to_u64())
+        cx.strings.copy_from_slice(b.d_strings.to_u64(), cx.def_text, b.d_text.to_u64(), text)
+        cx.def_text.truncate(b.d_text.to_u64())
+    }
+
+    cx.templates[t].defined = true
+    cx.templates[t].bound = bound
+    cx.b.base = base
+    cx.def_depth -= 1
+}
+
+// ---- structure ----------------------------------------------------------------------
+
+/// Open an element. Its static attributes come next, then what is bound to
+/// it, then its children, then `close`.
+pub fn Cx.open<M, P>(mut cx: Cx<M, P>, tag: str) {
+    if cx.b.defining { cx.def_open(tag) }
+    if cx.b.next == 0 {
+        // The root of a view is always bound: it is what gets inserted.
+        cx.els.push(cx.b.base)
+        cx.b.next = 1
+    } else {
+        cx.els.push(NIL)
+    }
+}
+
+fn Cx.def_open<M, P>(mut cx: Cx<M, P>, tag: str) {
+    let parent_ns = cx.def_child()
+    let ns: u32 = if tag == "math" { 2 } else if parent_ns != 0 { parent_ns } else if svg_only(tag) { 1 } else { 0 }
+    cx.def_words.push(TMPL_OPEN)
+    cx.def_words.push(ns)
+    cx.def_str(tag)
+    let root = cx.b.next == 0
+    cx.def_els.push(DefEl { child_ns: if tag == "foreignObject" { 0 } else { ns }, bind_pending: root })
+}
+
+/// A child of the innermost open element starts: what the element itself
+/// declares is complete. Returns the namespace the child is in.
+fn Cx.def_child<M, P>(mut cx: Cx<M, P>) -> u32 {
+    if cx.def_els.len() <= cx.b.d_els { return 0 }
+    let top = cx.def_els.len() - 1
+    if cx.def_els[top].bind_pending {
+        cx.def_els[top].bind_pending = false
+        cx.def_words.push(TMPL_BIND)
+    }
+    cx.def_els[top].children += 1
+    cx.def_els[top].hole = NIL
+    cx.def_els[top].child_ns
+}
+
+fn Cx.def_str<M, P>(mut cx: Cx<M, P>, s: str) {
+    cx.def_text.push_str(s)
+    cx.def_words.push(utf16_len(s))
+}
+
+/// A static attribute of the open element.
+pub fn Cx.attr<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
+    if !cx.b.defining { return }
+    let top = cx.def_els.len() - 1
+    // Attributes come before children.
+    assert cx.def_els[top].children == 0
+    if name == "class" {
+        cx.def_els[top].static_class = value.clone()
+        cx.def_els[top].has_class = true
+    } else if name == "style" {
+        cx.def_els[top].has_style = true
+    }
+    cx.def_words.push(TMPL_ATTR)
+    cx.def_str(name)
+    cx.def_str(value)
+}
+
+/// Static text.
+pub fn Cx.text<M, P>(mut cx: Cx<M, P>, text: str) {
+    if !cx.b.defining { return }
+    let _ = cx.def_child()
+    cx.def_words.push(TMPL_TEXT)
+    cx.def_str(text)
+}
+
+pub fn Cx.close<M, P>(mut cx: Cx<M, P>) {
+    if cx.b.defining { cx.def_close() }
+    cx.els.truncate(cx.els.len() - 1)
+}
+
+fn Cx.def_close<M, P>(mut cx: Cx<M, P>) {
+    let top = cx.def_els.len() - 1
+    let t = cx.b.tpl
+    if cx.def_els[top].bind_pending { cx.def_words.push(TMPL_BIND) }
+    if cx.def_els[top].children == 1 && cx.def_els[top].hole != NIL {
+        let hole = cx.def_els[top].hole
+        cx.templates[t].only[hole] = true
+    }
+    let only_class = cx.def_els[top].class_binds == 1 && !cx.def_els[top].has_class && !cx.def_els[top].prop_class
+    if only_class {
+        let named = cx.def_els[top].class_named
+        let bind = cx.def_els[top].class_bind
+        cx.templates[t].named[named].target = TARGET_ONLY_CLASS
+        if bind != NIL { cx.binds[bind].target = TARGET_ONLY_CLASS }
+    }
+    cx.def_els.truncate(top)
+    cx.def_words.push(TMPL_CLOSE)
+}
+
+/// The id of the innermost open element, which becomes a bound node if it is
+/// not one yet.
+pub fn Cx.node<M, P>(mut cx: Cx<M, P>) -> u32 {
+    let top = cx.els.len() - 1
+    let id = cx.els[top]
+    if id != NIL { return id }
+    let id = cx.b.base + cx.b.next
+    cx.b.next += 1
+    cx.els[top] = id
+    if cx.b.defining {
+        let el = cx.def_els.len() - 1
+        // An element is bound before its children are opened: node ids are
+        // handed out in document order. Call `cx.bound()` after its attributes.
+        assert cx.def_els[el].children == 0
+        cx.def_els[el].bind_pending = true
+    }
+    id
+}
+
+/// Mark the open element as one that something is bound to later, after its
+/// children: a form control's value, or a property.
+pub fn Cx.bound<M, P>(mut cx: Cx<M, P>) {
+    let _ = cx.node()
+}
+
+/// A place for something that is not part of the template: an empty text node.
+/// Views that are finished from here on, until the next call that describes
+/// structure, are inserted before it.
+pub fn Cx.hole<M, P>(mut cx: Cx<M, P>) -> u32 {
+    if cx.b.defining {
+        let _ = cx.def_child()
+        let t = cx.b.tpl
+        cx.templates[t].only.push(false)
+        if cx.def_els.len() > cx.b.d_els {
+            let top = cx.def_els.len() - 1
+            cx.def_els[top].hole = cx.b.holes
+        }
+        cx.def_words.push(TMPL_HOLE)
+    }
+    let id = cx.b.base + cx.b.next
+    cx.b.next += 1
+    cx.b.hole = id
+    cx.b.hole_index = cx.b.holes
+    cx.b.holes += 1
+    id
+}
+
+/// What a named call refers to: recorded with the template, then read back.
+fn Cx.named<M, P>(mut cx: Cx<M, P>, name: str, target: u8) -> Named {
+    let k = cx.b.named
+    cx.b.named += 1
+    let t = cx.b.tpl
+    if !cx.b.defining { return cx.templates[t].named[k] }
+    let id = cx.name(name)
+    let top = cx.def_els.len() - 1
+    let target = if target == TARGET_ATTR && name.starts_with("aria-") { TARGET_ARIA } else { target }
+    let preset = if target == TARGET_CLASS {
+        cx.def_els[top].class_binds += 1
+        cx.def_els[top].class_named = k
+        cx.def_els[top].class_bind = NIL
+        has_class(cx.def_els[top].static_class, name)
+    } else if target == TARGET_STYLE {
+        cx.def_els[top].has_style
+    } else {
+        false
+    }
+    if target == TARGET_ATTR && name == "class" { cx.def_els[top].has_class = true }
+    if target == TARGET_PROP && name == "className" { cx.def_els[top].prop_class = true }
+    let named = Named { name: id, target, preset }
+    cx.templates[t].named.push(named)
+    named
+}
+
+// ---- values that are set once ---------------------------------------------------------
+
+fn absent(target: u8, kind: u8, preset: bool) -> bool {
+    if preset { return false }
+    match target {
+        TARGET_ATTR | TARGET_CLASS | TARGET_ONLY_CLASS => kind == VALUE_NOTHING || kind == VALUE_OFF
+        TARGET_ARIA | TARGET_STYLE | TARGET_TEXT => kind == VALUE_NOTHING
+        _ => false
+    }
+}
+
+pub const VALUE_NOTHING: u8 = 0
+pub const VALUE_OFF: u8 = 1
+pub const VALUE_ON: u8 = 2
+pub const VALUE_TEXT: u8 = 3
+
+/// Emit the op that writes a value, up to the text of the value itself.
+/// True if the caller has to append that text.
+pub fn Cx.write_op<M, P>(mut cx: Cx<M, P>, node: u32, name: u32, target: u8, kind: u8) -> bool {
+    match target {
+        TARGET_ATTR | TARGET_ARIA => {
+            if kind == VALUE_TEXT || kind == VALUE_ON || (target == TARGET_ARIA && kind == VALUE_OFF) {
+                cx.ops.push(OP_SET_ATTR)
+                cx.emit_node(node)
+                cx.ops.push(name)
+                if kind == VALUE_TEXT { return true }
+                cx.emit_str(if target == TARGET_ATTR { "" } else if kind == VALUE_ON { "true" } else { "false" })
+            } else {
+                cx.ops.push(OP_DEL_ATTR)
+                cx.emit_node(node)
+                cx.ops.push(name)
+            }
+            false
+        }
+        TARGET_PROP => {
+            if kind == VALUE_ON || kind == VALUE_OFF {
+                cx.ops.push(OP_SET_PROP_BOOL)
+                cx.emit_node(node)
+                cx.ops.push(name)
+                cx.ops.push(if kind == VALUE_ON { 1 } else { 0 })
+                return false
+            }
+            cx.ops.push(OP_SET_PROP_STR)
+            cx.emit_node(node)
+            cx.ops.push(name)
+            if kind == VALUE_TEXT { return true }
+            cx.emit_str("")
+            false
+        }
+        TARGET_CLASS | TARGET_ONLY_CLASS => {
+            cx.ops.push(if target == TARGET_CLASS { OP_TOGGLE_CLASS } else { OP_ONLY_CLASS })
+            cx.emit_node(node)
+            cx.ops.push(name)
+            cx.ops.push(if kind == VALUE_ON { 1 } else { 0 })
+            false
+        }
+        TARGET_STYLE => {
+            cx.ops.push(OP_SET_STYLE)
+            cx.emit_node(node)
+            cx.ops.push(name)
+            if kind == VALUE_TEXT { return true }
+            cx.emit_str("")
+            false
+        }
+        _ => {
+            cx.ops.push(OP_SET_TEXT)
+            cx.emit_node(node)
+            if kind == VALUE_TEXT { return true }
+            cx.emit_str("")
+            false
+        }
+    }
+}
+
+/// `name={text}` with a value that is known when the view is built.
+pub fn Cx.set_attr<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
+    let n = cx.named(name, TARGET_ATTR)
+    let node = cx.node()
+    if cx.write_op(node, n.name, n.target, VALUE_TEXT) { cx.emit_str(value) }
+}
+
+/// A boolean attribute: present or not, or for `aria-*` spelled out.
+pub fn Cx.set_flag<M, P>(mut cx: Cx<M, P>, name: str, on: bool) {
+    let n = cx.named(name, TARGET_ATTR)
+    let node = cx.node()
+    let kind = if on { VALUE_ON } else { VALUE_OFF }
+    if !absent(n.target, kind, n.preset) {
+        let _ = cx.write_op(node, n.name, n.target, kind)
+    }
+}
+
+pub fn Cx.set_attr_u64<M, P>(mut cx: Cx<M, P>, name: str, value: u64) {
+    let n = cx.named(name, TARGET_ATTR)
+    let node = cx.node()
+    if cx.write_op(node, n.name, n.target, VALUE_TEXT) { cx.emit_u64(value) }
+}
+
+pub fn Cx.set_class<M, P>(mut cx: Cx<M, P>, name: str, on: bool) {
+    let n = cx.named(name, TARGET_CLASS)
+    let node = cx.node()
+    let kind = if on { VALUE_ON } else { VALUE_OFF }
+    if !absent(n.target, kind, n.preset) {
+        let _ = cx.write_op(node, n.name, n.target, kind)
+    }
+}
+
+pub fn Cx.set_style<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
+    let n = cx.named(name, TARGET_STYLE)
+    let node = cx.node()
+    if cx.write_op(node, n.name, n.target, VALUE_TEXT) { cx.emit_str(value) }
+}
+
+pub fn Cx.set_prop<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
+    let n = cx.named(name, TARGET_PROP)
+    let node = cx.node()
+    if cx.write_op(node, n.name, n.target, VALUE_TEXT) { cx.emit_str(value) }
+}
+
+pub fn Cx.set_prop_flag<M, P>(mut cx: Cx<M, P>, name: str, on: bool) {
+    let n = cx.named(name, TARGET_PROP)
+    let node = cx.node()
+    let _ = cx.write_op(node, n.name, n.target, if on { VALUE_ON } else { VALUE_OFF })
+}
+
+/// Text that is known when the view is built, as a child.
+pub fn Cx.say<M, P>(mut cx: Cx<M, P>, text: str) {
+    let node = cx.hole()
+    cx.ops.push(OP_SET_TEXT)
+    cx.emit_node(node)
+    cx.emit_str(text)
+}
+
+pub fn Cx.say_u64<M, P>(mut cx: Cx<M, P>, n: u64) {
+    let node = cx.hole()
+    cx.ops.push(OP_SET_TEXT)
+    cx.emit_node(node)
+    cx.emit_u64(n)
+}
+
+pub fn Cx.say_i64<M, P>(mut cx: Cx<M, P>, n: i64) {
+    let node = cx.hole()
+    cx.ops.push(OP_SET_TEXT)
+    cx.emit_node(node)
+    cx.emit_i64(n)
+}
+
+pub fn Cx.say_f64<M, P>(mut cx: Cx<M, P>, x: f64) {
+    let node = cx.hole()
+    cx.ops.push(OP_SET_TEXT)
+    cx.emit_node(node)
+    cx.emit_f64(x)
+}
+
+/// `opaque`: whatever is inside the open element belongs to other code, and
+/// is not verified.
+pub fn Cx.opaque<M, P>(mut cx: Cx<M, P>) {
+    let node = cx.node()
+    cx.ops.push(OP_OPAQUE)
+    cx.emit_node(node)
+}
+
+// ---- node refs ------------------------------------------------------------------------
+
+/// Remember the open element under a key of the app's choosing.
+pub fn Cx.mark<M, P>(mut cx: Cx<M, P>, key: u32) {
+    let node = cx.node()
+    while cx.refs.len() <= key {
+        cx.refs.push(NIL)
+    }
+    cx.refs[key] = node
+    if node >= PROVISIONAL { cx.fix_refs.push(key) }
+}
+
+/// The node id of a marked element, or NIL if there is none yet.
+pub fn Cx.marked<M, P>(cx: Cx<M, P>, key: u32) -> u32 {
+    if key < cx.refs.len() { cx.refs[key] } else { NIL }
+}
+
+/// Focus the marked element once the current batch is in the document.
+pub fn Cx.focus<M, P>(mut cx: Cx<M, P>, key: u32) {
+    let node = cx.marked(key)
+    if node != NIL { cx.focus_later(node, false) }
+}
+
+/// Like `focus`, and select the contents.
+pub fn Cx.focus_and_select<M, P>(mut cx: Cx<M, P>, key: u32) {
+    let node = cx.marked(key)
+    if node != NIL { cx.focus_later(node, true) }
+}
+
+// ---- listeners and bindings ---------------------------------------------------------------
+
+fn Cx.add_handler<M, P>(mut cx: Cx<M, P>, msg: u32, edited: u32) -> u32 {
+    let id = cx.create(K_HANDLER, CLEAN, msg, edited)
+    ((cx.nodes[id].version & 0xFF) << SLOT_BITS) | id
+}
+
+/// `on:event`: send `msg` to the app's `update` when the open element, or
+/// something inside it, gets the event.
+pub fn Cx.on<M, P>(mut cx: Cx<M, P>, event: str, move msg: M) {
+    let n = cx.named(event, TARGET_EVENT)
+    let node = cx.node()
+    let m = cx.keep_msg(move msg)
+    let handler = cx.add_handler(m, NIL)
+    cx.ops.push(OP_LISTEN)
+    cx.emit_node(node)
+    cx.ops.push(n.name)
+    cx.ops.push(handler)
+}
+
+fn Cx.add_bind<M, P>(mut cx: Cx<M, P>, node: u32, n: Named, move part: P) -> u32 {
+    let bind = Bind { node, name: n.name, target: n.target, preset: n.preset, edited: NIL, next: NIL }
+    let i = cx.keep_bind(bind, move part)
+    if node >= PROVISIONAL { cx.fix_binds.push(i) }
+    if cx.b.last == NIL {
+        cx.b.first = i
+    } else {
+        cx.binds[cx.b.last].next = i
+    }
+    cx.b.last = i
+    i
+}
+
+/// `name={..}` that depends on state: the app's `render` is asked for the value
+/// of `part`, now and whenever something it read has changed.
+pub fn Cx.bind_attr<M, P>(mut cx: Cx<M, P>, name: str, move part: P) {
+    let n = cx.named(name, TARGET_ATTR)
+    let node = cx.node()
+    let _ = cx.add_bind(node, n, move part)
+}
+
+/// `class:name={..}`.
+pub fn Cx.bind_class<M, P>(mut cx: Cx<M, P>, name: str, move part: P) {
+    let n = cx.named(name, TARGET_CLASS)
+    let node = cx.node()
+    let i = cx.add_bind(node, n, move part)
+    if cx.b.defining {
+        let top = cx.def_els.len() - 1
+        cx.def_els[top].class_bind = i
+    }
+}
+
+/// `style:name={..}`.
+pub fn Cx.bind_style<M, P>(mut cx: Cx<M, P>, name: str, move part: P) {
+    let n = cx.named(name, TARGET_STYLE)
+    let node = cx.node()
+    let _ = cx.add_bind(node, n, move part)
+}
+
+/// `prop:name={..}`. Goes after the element's children: call `cx.bound()` first.
+pub fn Cx.bind_prop<M, P>(mut cx: Cx<M, P>, name: str, move part: P) {
+    let n = cx.named(name, TARGET_PROP)
+    let node = cx.node()
+    let _ = cx.add_bind(node, n, move part)
+}
+
+/// Text between tags that depends on state.
+pub fn Cx.bind_text<M, P>(mut cx: Cx<M, P>, move part: P) {
+    let node = cx.hole()
+    let _ = cx.add_bind(node, Named { name: 0, target: TARGET_TEXT, preset: false }, move part)
+}

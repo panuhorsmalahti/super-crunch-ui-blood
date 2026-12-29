@@ -1,0 +1,58 @@
+namespace grid
+
+fn count(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        if text[at..at + needle.len()] == needle {
+            n += 1
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    n
+}
+
+test "the boxes follow the controls" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<header><h1>super-crunch-ui</h1><output id=\"fps\">0</output><span>fps</span><span>update 0.00 ms, worst frame 0.0 ms</span><label>Changing per frame <input id=\"percent\" max=\"100\" min=\"1\" type=\"range\" .value=\"10\"></input>10%</label><label>Grid <select id=\"size\" .value=\"300\"><option value=\"50\">50 x 50</option>")
+        assert page.contains("<button id=\"toggle\">Pause</button></header><main id=\"grid\" --size:300><i class=\"")
+        // A box that starts out off has no class attribute yet.
+        let on = count(page, "<i class=\"on\">")
+        assert on > 44000 && on < 46000
+        assert on + count(page, "<i>") == 90000
+        assert m.live.len() == 90000
+
+        // One frame flips a tenth of the boxes. Some are hit twice.
+        scui.send(mut m, mut cx, .Step) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let after = scui.html(cx)
+        assert count(after, "<i class=\"on\">") + count(after, "<i class=\"\">") + count(after, "<i>") == 90000
+        assert count(after, "<i class=\"\">") > 4000
+        assert after != page
+
+        cx.event.value = "50"
+        scui.fire(mut m, mut cx, "size", "change") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert count(page, "<i class=\"on\">") + count(page, "<i>") == 2500
+        assert page.contains("<select id=\"size\" .value=\"50\">")
+        assert page.contains("<main id=\"grid\" --size:50>")
+        assert m.live.len() == 2500
+
+        cx.event.value = "37"
+        scui.fire(mut m, mut cx, "percent", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains(".value=\"37\"></input>37%</label>")
+
+        scui.fire(mut m, mut cx, "toggle", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<button id=\"toggle\">Run</button>")
+        let live = cx.live_counts()
+        scui.fire(mut m, mut cx, "toggle", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<button id=\"toggle\">Pause</button>")
+        scui.fire(mut m, mut cx, "toggle", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert cx.live_counts() == live
+    }
+}

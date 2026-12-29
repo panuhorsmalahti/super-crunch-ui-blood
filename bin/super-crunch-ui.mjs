@@ -10,7 +10,7 @@ const usage = `Usage:
       --offline                     add a service worker, for use without a network
   super-crunch-ui dev <app> [--port 8080]  serve with live reload and DOM verification
 
-An app is a directory with a Cargo.toml and an index.html.`;
+An app is a directory with a package.blood and an index.html.`;
 
 const args = process.argv.slice(2);
 const command = args.shift();

@@ -1,0 +1,6 @@
+/// The Blood packages of super-crunch-ui: the framework, the examples and the
+/// app the browser tests run.
+Workspace {
+    toolchain: "0.0.25"
+    members: ["pkg/scui", "pkg/scui_api", "examples/rows", "examples/grid", "examples/tracker", "examples/media", "examples/board", "tests/app"]
+}

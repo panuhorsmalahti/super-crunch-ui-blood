@@ -1,0 +1,989 @@
+// Reactive graph, ownership tree and op batch.
+//
+// Everything with a lifetime (signals, memos, effects, event handlers, cloned
+// template blocks, timers) is a node in one slab, linked to its owner through
+// an intrusive list. Dependency edges live in a second slab. In steady state,
+// updates allocate nothing here.
+//
+// Blood stores no closures, so a node that has something to run holds a value
+// of the app's instead: a part (`P`) for what is evaluated, a message (`M`)
+// for what is handled. `graph.blood` runs them through the app's `App` impl.
+namespace scui
+
+pub const NIL: u32 = 0xFFFF_FFFF
+
+/// Handler ids are packed as `version << 22 | node` and must stay within 30
+/// bits, so that JS engines store them as small integers.
+pub const SLOT_BITS: u32 = 22
+pub const MAX_SLOTS: u32 = 4_194_304
+
+pub const K_FREE: u8 = 0
+/// An owner that is disposed by hand.
+pub const K_SCOPE: u8 = 1
+/// A signal that holds a `bool`, in `a`.
+pub const K_FLAG: u8 = 2
+/// Something that can be subscribed to. The value lives in the model.
+pub const K_SIGNAL: u8 = 3
+/// `a`: part. Evaluating it stores the value and reports whether it changed.
+pub const K_MEMO: u8 = 4
+/// `a`: part.
+pub const K_EFFECT: u8 = 5
+/// The bindings of one view. `a`: the first of them.
+pub const K_VIEW: u8 = 6
+/// A `{hole}` whose contents are built again when what they read changes.
+/// `a`: part, `b`: contents.
+pub const K_SLOT: u8 = 7
+/// `a`: message or NIL, `b`: a signal to notify afterwards, or NIL.
+pub const K_HANDLER: u8 = 8
+/// `a`: message, `b`: whether it repeats.
+pub const K_TIMER: u8 = 9
+/// `a`: message, delivered when the owner goes away.
+pub const K_CLEANUP: u8 = 10
+/// A cloned template. `a`: template, `b`: base node id.
+pub const K_BLOCK: u8 = 11
+/// A row of a keyed list, and the owner of its view. `a`: its index.
+pub const K_ROW: u8 = 12
+/// A runtime-held value. `a`: index into `atoms`.
+pub const K_ATOM: u8 = 13
+/// A JS object kept alive for as long as its owner lives. `a` is the handle.
+pub const K_HANDLE: u8 = 14
+/// A message JS can call. `a` is the message, `b` the callback id. `cursor`
+/// and `run` name a scope that goes away once it was called.
+pub const K_CALLBACK: u8 = 15
+/// An event listener on a JS object. `a` is the object's handle, `b` the
+/// callback id, `run` and `cursor` the address and length of the event name.
+pub const K_LISTENER: u8 = 16
+/// A method to call on a JS object when the owner goes away. `a` is the
+/// object's handle, `run` and `cursor` the address and length of the method's
+/// name. `b`: `FINAL_ALWAYS`, or one of the two below.
+pub const K_FINALLY: u8 = 17
+/// A scope that goes away as soon as one of the callbacks in it was called:
+/// what waits for a promise, or for the one answer of a worker.
+pub const K_ONCE: u8 = 18
+
+pub const FINAL_ALWAYS: u32 = 0
+pub const FINAL_CALLED_OFF: u32 = 1
+/// Only if its `K_ONCE` goes away before a callback in it was called.
+pub const FINAL_IF_ABANDONED: u32 = 2
+
+pub const CLEAN: u8 = 0
+/// An upstream memo may have changed.
+pub const CHECK: u8 = 1
+pub const DIRTY: u8 = 2
+
+@derive(Copy)
+pub struct Node {
+    pub kind: u8 = 0
+    pub state: u8 = 0
+    pub version: u32 = 0
+    /// Creation order. Owners are always created before what they own.
+    pub seq: u32 = 0
+    pub owner: u32 = NIL
+    pub prev: u32 = NIL
+    pub next: u32 = NIL
+    pub child: u32 = NIL
+    pub source: u32 = NIL
+    /// Last source link confirmed during the current run.
+    pub cursor: u32 = NIL
+    pub sub: u32 = NIL
+    pub last_sub: u32 = NIL
+    /// Observers: id of the current run. Sources: id of the last run to read it.
+    pub run: u32 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+}
+
+@derive(Copy)
+pub struct Link {
+    pub source: u32
+    pub observer: u32
+    pub prev_sub: u32
+    pub next_sub: u32
+    pub next_source: u32
+}
+
+@derive(Copy)
+pub struct Queued {
+    pub seq: u32
+    pub id: u32
+    pub version: u32
+}
+
+/// Owner and observer, to restore after running something.
+@derive(Copy)
+pub struct Context {
+    pub owner: u32
+    pub owner_version: u32
+    pub observer: u32
+}
+
+/// DOM nodes built by a view: one node, or siblings between two marker text
+/// nodes plus the fragment that holds them until they are first inserted.
+@derive(Copy)
+pub struct View {
+    pub fragment: u32
+    pub first: u32
+    pub last: u32
+}
+
+/// A value written to the DOM, kept to compare the next one against.
+pub enum Val {
+    /// Nothing was written yet.
+    Unset
+    /// Absent: `None` in the Rust version.
+    Nothing
+    Bool(bool)
+    Int(i64)
+    Num(f64)
+    Str(str)
+}
+
+/// One attribute, property, class, style or piece of text of one element.
+@derive(Copy)
+pub struct Bind {
+    pub node: u32
+    pub name: u32
+    pub target: u8
+    /// The template already has something here, so even "absent" has to be written.
+    pub preset: bool
+    /// For form controls: notified after the user edits, to write the value again.
+    pub edited: u32
+    pub next: u32
+}
+
+@derive(Copy)
+pub struct Row {
+    pub key: u64
+    /// Changes when the item does.
+    pub stamp: u64
+    pub view: View
+    pub node: u32
+    pub version: u32
+}
+
+/// What a slot holds.
+pub struct Content {
+    /// Where it goes: before this empty text node.
+    pub anchor: u32 = NIL
+    /// The template and hole the anchor comes from, which tell whether the
+    /// anchor's parent holds nothing else.
+    pub tpl: u32 = NIL
+    pub hole: u32 = 0
+    /// 0 rebuilt on every run, 1 rebuilt when its key changes, 2 a keyed list.
+    pub mode: u8 = 0
+    pub kept: bool = false
+    pub key: Val = Val.Unset
+    pub views: Vec<View> = []
+    pub rows: Vec<Row> = []
+}
+
+pub const CONTENT_PLAIN: u8 = 0
+pub const CONTENT_KEYED: u8 = 1
+pub const CONTENT_EACH: u8 = 2
+
+@derive(Copy)
+pub struct Named {
+    pub name: u32
+    pub target: u8
+    pub preset: bool
+}
+
+pub struct Template {
+    pub defined: bool = false
+    pub bound: u32 = 0
+    /// Base ids of instances that were removed.
+    pub free: Vec<u32> = []
+    /// Per call that names an attribute, class, style, property or event, in
+    /// the order a view makes them: what the name is and where it goes.
+    pub named: Vec<Named> = []
+    /// Per hole: whether its parent holds nothing else.
+    pub only: Vec<bool> = []
+}
+
+/// The view being built.
+@derive(Copy)
+pub struct Builder {
+    pub active: bool = false
+    /// First use: the calls that describe structure are recorded as a template.
+    pub defining: bool = false
+    pub fragment: bool = false
+    pub tpl: u32 = 0
+    pub base: u32 = 0
+    pub next: u32 = 0
+    pub named: u32 = 0
+    pub holes: u32 = 0
+    pub els: u32 = 0
+    pub first: u32 = NIL
+    pub last: u32 = NIL
+    /// Where finished child views go.
+    pub hole: u32 = NIL
+    pub hole_index: u32 = 0
+    pub block: u32 = NIL
+    pub d_ops: u32 = 0
+    pub d_strings: u32 = 0
+    pub d_words: u32 = 0
+    pub d_text: u32 = 0
+    pub d_els: u32 = 0
+    pub d_fix_ops: u32 = 0
+    pub d_fix_binds: u32 = 0
+    pub d_fix_contents: u32 = 0
+    pub d_fix_refs: u32 = 0
+}
+
+/// An open element of a template that is being recorded.
+pub struct DefEl {
+    pub child_ns: u32 = 0
+    pub children: u32 = 0
+    /// The last child, if it is a hole.
+    pub hole: u32 = NIL
+    pub bind_pending: bool = false
+    pub static_class: str = ""
+    pub has_class: bool = false
+    pub has_style: bool = false
+    pub prop_class: bool = false
+    pub class_binds: u32 = 0
+    /// The one `class:` binding, to turn into an `ONLY_CLASS` one.
+    pub class_named: u32 = NIL
+    pub class_bind: u32 = NIL
+}
+
+@derive(Copy)
+pub struct Key {
+    pub key: u64
+    pub stamp: u64
+}
+
+/// Work for the host that pure code asked for, done when the batch ends.
+@derive(Copy)
+pub struct Command {
+    pub kind: u32
+    pub id: u32
+    pub ms: f64
+}
+
+pub const COMMAND_TIMER_STOP: u32 = 0xFFFF_FFFF
+
+pub struct After<M> {
+    pub owner: u32
+    pub version: u32
+    pub msg: M
+}
+
+/// The event being handled. Everything is copied out of the browser's event
+/// before wasm is called, so reading a field is free.
+pub struct Event {
+    pub flags: u32 = 0
+    pub button: u32 = 0
+    pub client_x: f64 = 0.0
+    pub client_y: f64 = 0.0
+    pub delta_y: f64 = 0.0
+    /// `KeyboardEvent.key`; empty for other events.
+    pub key: str = ""
+    /// `value` of the target, if it is a form control.
+    pub value: str = ""
+    pub result: u32 = 0
+}
+
+pub struct SelectorState {
+    pub scope: u32 = NIL
+    pub has_current: bool = false
+    pub current: u64 = 0
+    pub entries: Map<u64, u32> = Map.new()
+    /// Sweep unused entries once the map grows past this.
+    pub sweep_at: u64 = 64
+}
+
+pub struct Cx<M, P> {
+    pub nodes: Vec<Node>
+    pub free_nodes: Vec<u32>
+    pub links: Vec<Link>
+    pub free_link: u32
+    pub observer: u32
+    /// Node and version. The version tells when the owner died while its code
+    /// was still running.
+    pub owner: u32
+    pub owner_version: u32
+    pub next_seq: u32
+    pub next_run: u32
+    pub queue: Vec<Queued>
+    pub mark_stack: Vec<u32>
+
+    pub ops: Vec<u32>
+    pub strings: std.bytes.Bytes
+    pub next_node: u32
+    pub templates: Vec<Template>
+    pub names: Map<str, u32>
+    /// Blocks disposed in this batch, as (template, base). Released at its end,
+    /// so that every op in a batch can still refer to them.
+    pub pending_free: Vec<u32>
+    pub focus_node: u32
+    pub focus_select: bool
+    /// JS handles and callbacks dropped in this batch, as (release kind, id).
+    pub released: Vec<u32>
+
+    pub parts: Vec<P>
+    pub free_parts: Vec<u32>
+    pub msgs: Vec<M>
+    pub free_msgs: Vec<u32>
+    pub binds: Vec<Bind>
+    pub bind_parts: Vec<P>
+    pub bind_last: Vec<Val>
+    pub free_bind: u32
+    pub contents: Vec<Content>
+    pub free_contents: Vec<u32>
+    pub selectors: Vec<SelectorState>
+    pub atoms: Vec<Val>
+    pub free_atoms: Vec<u32>
+
+    pub b: Builder
+    pub builders: Vec<Builder>
+    /// Node ids of the open elements; NIL for one that is not bound.
+    pub els: Vec<u32>
+    /// Finished views that nothing has placed yet.
+    pub result: Vec<View>
+    pub keys: Vec<Key>
+    pub def_depth: u32
+    pub def_words: Vec<u32>
+    pub def_text: std.bytes.Bytes
+    pub def_els: Vec<DefEl>
+    pub fix_ops: Vec<u32>
+    pub fix_binds: Vec<u32>
+    pub fix_contents: Vec<u32>
+    pub fix_refs: Vec<u32>
+    /// Node ids that the app asked to keep, by its own keys.
+    pub refs: Vec<u32>
+
+    pub cur_bind: u32
+    pub cur_content: u32
+    pub memo_changed: bool
+    pub posted: Vec<M>
+    pub cleanups: Vec<u32>
+    pub after: Vec<After<M>>
+    pub commands: Vec<Command>
+    pub event: Event
+    /// Scratch space for numbers on their way to the string heap.
+    pub scratch: str
+    pub mirror: Mirror
+
+    /// How many calls from JS are waiting for a call into JS to return.
+    pub depth: u32
+    /// How many owners each JS handle has. It is released when none is left.
+    pub handle_refs: Vec<u32>
+    /// Handles received in this batch. Unless kept, they go when it ends.
+    pub pool: Vec<u32>
+    /// The node of each callback id.
+    pub callbacks: Vec<u32>
+    pub free_callbacks: Vec<u32>
+    /// Listeners to remove: object, callback, name address, name length.
+    pub unlisten: Vec<u32>
+    /// What JS passed to the callback being run, and what it gets back.
+    pub args: Vec<scui.js.Value>
+    pub reply: scui.js.Value
+    /// Calls whose result nobody needs go into the batch.
+    pub queueing: bool
+    pub arg_queued: bool
+    pub arg_start: u64
+}
+
+pub fn Cx.new<M, P>() -> Cx<M, P> {
+    Cx {
+        nodes: []
+        free_nodes: []
+        links: []
+        free_link: NIL
+        observer: NIL
+        owner: NIL
+        owner_version: 0
+        next_seq: 0
+        next_run: 1
+        queue: []
+        mark_stack: []
+        ops: []
+        strings: std.bytes.Bytes.new()
+        next_node: FIRST_FREE_ID
+        templates: []
+        names: Map.new()
+        pending_free: []
+        focus_node: NIL
+        focus_select: false
+        released: []
+        parts: []
+        free_parts: []
+        msgs: []
+        free_msgs: []
+        binds: []
+        bind_parts: []
+        bind_last: []
+        free_bind: NIL
+        contents: []
+        free_contents: []
+        selectors: []
+        atoms: []
+        free_atoms: []
+        b: Builder {}
+        builders: []
+        els: []
+        result: []
+        keys: []
+        def_depth: 0
+        def_words: []
+        def_text: std.bytes.Bytes.new()
+        def_els: []
+        fix_ops: []
+        fix_binds: []
+        fix_contents: []
+        fix_refs: []
+        refs: []
+        cur_bind: NIL
+        cur_content: NIL
+        memo_changed: false
+        posted: []
+        cleanups: []
+        after: []
+        commands: []
+        event: Event {}
+        scratch: ""
+        mirror: Mirror {}
+        depth: 0
+        handle_refs: []
+        pool: []
+        callbacks: []
+        free_callbacks: []
+        unlisten: []
+        args: []
+        reply: scui.js.Value.Undefined
+        queueing: false
+        arg_queued: false
+        arg_start: 0
+    }
+}
+
+/// One unit per code point, plus one for each outside the BMP.
+pub fn utf16_len(bytes: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in bytes {
+        if (b & 0xC0) != 0x80 { n += 1 }
+        if b >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+// ---- nodes --------------------------------------------------------------------
+
+pub fn Cx.alive<M, P>(cx: Cx<M, P>, id: u32, version: u32) -> bool {
+    id < cx.nodes.len() && cx.nodes[id].version == version && cx.nodes[id].kind != K_FREE
+}
+
+/// A node owned by whatever is running.
+pub fn Cx.create<M, P>(mut cx: Cx<M, P>, kind: u8, state: u8, a: u32, b: u32) -> u32 {
+    let owner = if cx.alive(cx.owner, cx.owner_version) { cx.owner } else { NIL }
+    cx.create_in(owner, kind, state, a, b)
+}
+
+pub fn Cx.create_in<M, P>(mut cx: Cx<M, P>, owner: u32, kind: u8, state: u8, a: u32, b: u32) -> u32 {
+    let seq = cx.next_seq
+    cx.next_seq = seq.wrapping_add(1)
+    let next = if owner == NIL { NIL } else { cx.nodes[owner].child }
+    let node = Node { kind, state, seq, owner, next, a, b }
+    let id = if cx.free_nodes.try_pop() is .Some(free) {
+        node.version = cx.nodes[free].version
+        cx.nodes[free] = node
+        free
+    } else {
+        assert cx.nodes.len() < MAX_SLOTS
+        cx.nodes.push(node)
+        cx.nodes.len().to_u32() - 1
+    }
+    if next != NIL { cx.nodes[next].prev = id }
+    if owner != NIL { cx.nodes[owner].child = id }
+    id
+}
+
+fn Cx.detach<M, P>(mut cx: Cx<M, P>, id: u32) {
+    let n = cx.nodes[id]
+    if n.prev != NIL {
+        cx.nodes[n.prev].next = n.next
+    } else if n.owner != NIL {
+        cx.nodes[n.owner].child = n.next
+    }
+    if n.next != NIL { cx.nodes[n.next].prev = n.prev }
+}
+
+/// Free `id` and everything below it. `id` must already be detached.
+fn Cx.reap<M, P>(mut cx: Cx<M, P>, id: u32) {
+    let child = cx.nodes[id].child
+    while child != NIL {
+        let next = cx.nodes[child].next
+        cx.reap(child)
+        child = next
+    }
+    cx.drop_sources(id, NIL)
+    while cx.nodes[id].sub != NIL {
+        let link = cx.nodes[id].sub
+        let observer = cx.links[link].observer
+        cx.remove_source_link(observer, link)
+    }
+    let n = cx.nodes[id]
+    cx.nodes[id].version = n.version.wrapping_add(1)
+    cx.nodes[id].child = NIL
+    cx.nodes[id].state = CLEAN
+    cx.nodes[id].kind = K_FREE
+    match n.kind {
+        K_BLOCK => {
+            cx.pending_free.push(n.a)
+            cx.pending_free.push(n.b)
+        }
+        K_MEMO | K_EFFECT => cx.free_parts.push(n.a)
+        K_VIEW => cx.free_binds(n.a)
+        K_SLOT => {
+            cx.free_parts.push(n.a)
+            cx.free_content(n.b)
+        }
+        K_HANDLER => {
+            if n.a != NIL { cx.free_msgs.push(n.a) }
+        }
+        K_TIMER => {
+            cx.free_msgs.push(n.a)
+            cx.commands.push(Command { kind: COMMAND_TIMER_STOP, id, ms: 0.0 })
+        }
+        // The message is delivered, and its place freed, when the batch ends.
+        K_CLEANUP => cx.cleanups.push(n.a)
+        K_ATOM => {
+            cx.atoms[n.a] = Val.Unset
+            cx.free_atoms.push(n.a)
+        }
+        K_HANDLE => cx.drop_ref(n.a)
+        K_CALLBACK => {
+            if n.a != NIL { cx.free_msgs.push(n.a) }
+            cx.callbacks[n.b] = NIL
+            cx.released.push(RELEASE_CALLBACK)
+            cx.released.push(n.b)
+        }
+        // Done when the batch ends, before anything is released.
+        K_LISTENER => {
+            if n.a != NIL {
+                cx.unlisten.push(n.a)
+                cx.unlisten.push(n.b)
+                cx.unlisten.push(n.run)
+                cx.unlisten.push(n.cursor)
+            }
+        }
+        K_FINALLY => {
+            if n.b != FINAL_CALLED_OFF {
+                // No callback: `finish` makes a plain call of it.
+                cx.unlisten.push(n.a)
+                cx.unlisten.push(NIL)
+                cx.unlisten.push(n.run)
+                cx.unlisten.push(n.cursor)
+            } else {
+                cx.drop_ref(n.a)
+            }
+        }
+        _ => {}
+    }
+    cx.free_nodes.push(id)
+}
+
+/// One more owner for a JS handle.
+pub fn Cx.retain<M, P>(mut cx: Cx<M, P>, handle: u32) {
+    if handle == 0 { return }
+    while cx.handle_refs.len() <= handle {
+        cx.handle_refs.push(0)
+    }
+    cx.handle_refs[handle] += 1
+}
+
+/// One owner less. JS forgets the object when the batch ends, if that was the last.
+pub fn Cx.drop_ref<M, P>(mut cx: Cx<M, P>, handle: u32) {
+    if handle == 0 || handle >= cx.handle_refs.len() || cx.handle_refs[handle] == 0 { return }
+    cx.handle_refs[handle] -= 1
+    if cx.handle_refs[handle] == 0 {
+        cx.released.push(RELEASE_OBJECT)
+        cx.released.push(handle)
+    }
+}
+
+fn Cx.free_binds<M, P>(mut cx: Cx<M, P>, first: u32) {
+    let i = first
+    while i != NIL {
+        let next = cx.binds[i].next
+        cx.bind_last[i] = Val.Unset
+        cx.binds[i].next = cx.free_bind
+        cx.free_bind = i
+        i = next
+    }
+}
+
+fn Cx.free_content<M, P>(mut cx: Cx<M, P>, c: u32) {
+    cx.contents[c].views.clear()
+    cx.contents[c].rows.clear()
+    cx.contents[c].key = Val.Unset
+    cx.contents[c].mode = CONTENT_PLAIN
+    cx.free_contents.push(c)
+}
+
+pub fn Cx.dispose<M, P>(mut cx: Cx<M, P>, id: u32, version: u32) {
+    if cx.alive(id, version) {
+        cx.detach(id)
+        cx.reap(id)
+    }
+}
+
+pub fn Cx.dispose_children<M, P>(mut cx: Cx<M, P>, id: u32) {
+    let child = cx.nodes[id].child
+    cx.nodes[id].child = NIL
+    while child != NIL {
+        let next = cx.nodes[child].next
+        cx.reap(child)
+        child = next
+    }
+}
+
+// ---- dependency edges -----------------------------------------------------------
+
+/// Subscribe whatever is running to `source`.
+pub fn Cx.track<M, P>(mut cx: Cx<M, P>, source: u32) {
+    let observer = cx.observer
+    if observer == NIL || cx.nodes[observer].kind == K_FREE { return }
+    let run = cx.nodes[observer].run
+    if cx.nodes[source].run == run { return } // already read in this run
+    cx.nodes[source].run = run
+
+    let cursor = cx.nodes[observer].cursor
+    let expected = if cursor == NIL { cx.nodes[observer].source } else { cx.links[cursor].next_source }
+    if expected != NIL && cx.links[expected].source == source {
+        cx.nodes[observer].cursor = expected // same as last run
+        return
+    }
+
+    let prev_sub = cx.nodes[source].last_sub
+    let link = Link { source, observer, prev_sub, next_sub: NIL, next_source: expected }
+    let id = if cx.free_link != NIL {
+        let free = cx.free_link
+        cx.free_link = cx.links[free].next_source
+        cx.links[free] = link
+        free
+    } else {
+        cx.links.push(link)
+        cx.links.len().to_u32() - 1
+    }
+    if prev_sub == NIL {
+        cx.nodes[source].sub = id
+    } else {
+        cx.links[prev_sub].next_sub = id
+    }
+    cx.nodes[source].last_sub = id
+    if cursor == NIL {
+        cx.nodes[observer].source = id
+    } else {
+        cx.links[cursor].next_source = id
+    }
+    cx.nodes[observer].cursor = id
+}
+
+/// Remove the source links of `observer` that come after `after`.
+fn Cx.drop_sources<M, P>(mut cx: Cx<M, P>, observer: u32, after: u32) {
+    let link = if after == NIL { cx.nodes[observer].source } else { cx.links[after].next_source }
+    if after == NIL {
+        cx.nodes[observer].source = NIL
+    } else {
+        cx.links[after].next_source = NIL
+    }
+    while link != NIL {
+        let next = cx.links[link].next_source
+        cx.unsubscribe(link)
+        link = next
+    }
+}
+
+fn Cx.remove_source_link<M, P>(mut cx: Cx<M, P>, observer: u32, link: u32) {
+    let next = cx.links[link].next_source
+    let prev = NIL
+    let cur = cx.nodes[observer].source
+    while cur != link {
+        prev = cur
+        cur = cx.links[cur].next_source
+    }
+    if prev == NIL {
+        cx.nodes[observer].source = next
+    } else {
+        cx.links[prev].next_source = next
+    }
+    if cx.nodes[observer].cursor == link { cx.nodes[observer].cursor = prev }
+    cx.unsubscribe(link)
+}
+
+fn Cx.unsubscribe<M, P>(mut cx: Cx<M, P>, id: u32) {
+    let l = cx.links[id]
+    if l.prev_sub == NIL {
+        cx.nodes[l.source].sub = l.next_sub
+    } else {
+        cx.links[l.prev_sub].next_sub = l.next_sub
+    }
+    if l.next_sub == NIL {
+        cx.nodes[l.source].last_sub = l.prev_sub
+    } else {
+        cx.links[l.next_sub].prev_sub = l.prev_sub
+    }
+    cx.links[id].next_source = cx.free_link
+    cx.free_link = id
+}
+
+/// Tell the observers of `source` that it changed.
+pub fn Cx.notify<M, P>(mut cx: Cx<M, P>, source: u32) {
+    cx.mark_subs(source, DIRTY)
+    while cx.mark_stack.try_pop() is .Some(id) {
+        cx.mark_subs(id, CHECK)
+    }
+}
+
+fn Cx.mark_subs<M, P>(mut cx: Cx<M, P>, source: u32, state: u8) {
+    let link = cx.nodes[source].sub
+    while link != NIL {
+        let l = cx.links[link]
+        let n = cx.nodes[l.observer]
+        if n.state == CLEAN {
+            if n.kind == K_MEMO {
+                cx.mark_stack.push(l.observer)
+            } else {
+                cx.queue.push(Queued { seq: n.seq, id: l.observer, version: n.version })
+            }
+            cx.nodes[l.observer].state = state
+        } else if state == DIRTY {
+            cx.nodes[l.observer].state = DIRTY
+        }
+        link = l.next_sub
+    }
+}
+
+/// A memo changed: its observers have to re-run rather than just check.
+/// Those that are clean pulled the new value themselves.
+pub fn Cx.promote_subs<M, P>(mut cx: Cx<M, P>, memo: u32) {
+    let link = cx.nodes[memo].sub
+    while link != NIL {
+        let l = cx.links[link]
+        if cx.nodes[l.observer].state == CHECK { cx.nodes[l.observer].state = DIRTY }
+        link = l.next_sub
+    }
+}
+
+// ---- context --------------------------------------------------------------------
+
+pub fn Cx.enter<M, P>(mut cx: Cx<M, P>, owner: u32, version: u32, observer: u32) -> Context {
+    let saved = Context { owner: cx.owner, owner_version: cx.owner_version, observer: cx.observer }
+    cx.owner = owner
+    cx.owner_version = version
+    cx.observer = observer
+    saved
+}
+
+pub fn Cx.leave<M, P>(mut cx: Cx<M, P>, saved: Context) {
+    cx.owner = saved.owner
+    cx.owner_version = saved.owner_version
+    cx.observer = saved.observer
+}
+
+/// The version of `owner`, or of nobody.
+pub fn Cx.version_of<M, P>(cx: Cx<M, P>, owner: u32) -> u32 {
+    if owner == NIL { 0 } else { cx.nodes[owner].version }
+}
+
+/// From here on, what the running effect reads does not subscribe it.
+pub fn Cx.untrack<M, P>(mut cx: Cx<M, P>) {
+    cx.observer = NIL
+}
+
+/// Start a run of an observer: what it reads from now on is recorded.
+pub fn Cx.observe_begin<M, P>(mut cx: Cx<M, P>, id: u32) -> Context {
+    let run = cx.next_run
+    cx.next_run = if run == NIL { 1 } else { run + 1 }
+    cx.nodes[id].run = run
+    cx.nodes[id].cursor = NIL
+    cx.enter(id, cx.nodes[id].version, id)
+}
+
+pub fn Cx.observe_end<M, P>(mut cx: Cx<M, P>, id: u32, version: u32, saved: Context) {
+    cx.leave(saved)
+    if cx.alive(id, version) {
+        let cursor = cx.nodes[id].cursor
+        cx.drop_sources(id, cursor)
+    }
+}
+
+// ---- payloads -------------------------------------------------------------------
+
+pub fn Cx.keep_part<M, P>(mut cx: Cx<M, P>, move part: P) -> u32 {
+    if cx.free_parts.try_pop() is .Some(i) {
+        cx.parts[i] = part
+        i
+    } else {
+        cx.parts.push(part)
+        cx.parts.len().to_u32() - 1
+    }
+}
+
+pub fn Cx.keep_msg<M, P>(mut cx: Cx<M, P>, move msg: M) -> u32 {
+    if cx.free_msgs.try_pop() is .Some(i) {
+        cx.msgs[i] = msg
+        i
+    } else {
+        cx.msgs.push(msg)
+        cx.msgs.len().to_u32() - 1
+    }
+}
+
+pub fn Cx.keep_bind<M, P>(mut cx: Cx<M, P>, bind: Bind, move part: P) -> u32 {
+    if cx.free_bind != NIL {
+        let i = cx.free_bind
+        cx.free_bind = cx.binds[i].next
+        cx.binds[i] = bind
+        cx.bind_parts[i] = part
+        i
+    } else {
+        cx.binds.push(bind)
+        cx.bind_parts.push(part)
+        cx.bind_last.push(Val.Unset)
+        cx.binds.len().to_u32() - 1
+    }
+}
+
+pub fn Cx.keep_content<M, P>(mut cx: Cx<M, P>, anchor: u32, tpl: u32, hole: u32) -> u32 {
+    let c = if cx.free_contents.try_pop() is .Some(i) {
+        i
+    } else {
+        cx.contents.push(Content {})
+        cx.contents.len().to_u32() - 1
+    }
+    cx.contents[c].anchor = anchor
+    cx.contents[c].tpl = tpl
+    cx.contents[c].hole = hole
+    cx.contents[c].kept = false
+    c
+}
+
+// ---- op batch -------------------------------------------------------------------
+
+/// Node ids at and above this stand for nodes of a view whose template is
+/// still being recorded. `build.blood` replaces them when the view ends.
+pub const PROVISIONAL: u32 = 0xF000_0000
+
+pub fn Cx.emit<M, P>(mut cx: Cx<M, P>, word: u32) {
+    cx.ops.push(word)
+}
+
+/// A node id as an operand.
+pub fn Cx.emit_node<M, P>(mut cx: Cx<M, P>, node: u32) {
+    if node >= PROVISIONAL { cx.fix_ops.push(cx.ops.len().to_u32()) }
+    cx.ops.push(node)
+}
+
+/// Append a string operand.
+pub fn Cx.emit_str<M, P>(mut cx: Cx<M, P>, s: str) {
+    cx.strings.push_str(s)
+    cx.ops.push(utf16_len(s))
+}
+
+/// A string operand that is a number in decimal.
+pub fn Cx.emit_u64<M, P>(mut cx: Cx<M, P>, n: u64) {
+    let start = cx.strings.len()
+    cx.strings.push_u64(n)
+    cx.ops.push((cx.strings.len() - start).to_u32())
+}
+
+pub fn Cx.emit_i64<M, P>(mut cx: Cx<M, P>, n: i64) {
+    let start = cx.strings.len()
+    cx.strings.push_i64(n)
+    cx.ops.push((cx.strings.len() - start).to_u32())
+}
+
+pub fn Cx.emit_f64<M, P>(mut cx: Cx<M, P>, x: f64) {
+    cx.scratch = ""
+    push_float(mut cx.scratch, x)
+    cx.strings.push_str(cx.scratch)
+    cx.ops.push(cx.scratch.len().to_u32())
+}
+
+/// A number the way JS and Rust print it: no exponent, no trailing zeros.
+pub fn push_float(mut out: str, x: f64) {
+    if x != x {
+        out.push("NaN")
+    } else if x == x.floor() && x.abs() < 9.0e15 {
+        if x == 0.0 && 1.0 / x < 0.0 { out.push("-") }
+        out.push_i64(x.to_i64())
+    } else if x > 1.0e300 * 1.0e300 {
+        out.push("inf")
+    } else if x < -1.0e300 * 1.0e300 {
+        out.push("-inf")
+    } else {
+        out.push_f64_shortest(x)
+    }
+}
+
+/// The id of an attribute, property, class or event name. JS is told once.
+pub fn Cx.name<M, P>(mut cx: Cx<M, P>, text: str) -> u32 {
+    if cx.names.lookup_str(text) is .Some(id) { return id }
+    let id = cx.names.len().to_u32()
+    cx.names.insert(text.clone(), id)
+    cx.ops.push(OP_DEF_NAME)
+    cx.ops.push(id)
+    cx.emit_str(text)
+    id
+}
+
+/// Focus `node` once the current batch is in the document.
+pub fn Cx.focus_later<M, P>(mut cx: Cx<M, P>, node: u32, select: bool) {
+    cx.focus_node = node
+    cx.focus_select = select
+}
+
+pub fn Cx.begin_batch<M, P>(mut cx: Cx<M, P>) {
+    cx.ops.clear()
+    cx.strings.clear()
+}
+
+pub fn Cx.end_batch<M, P>(mut cx: Cx<M, P>) {
+    // Last, because an element can only be focused once it is attached.
+    if cx.focus_node != NIL {
+        cx.ops.push(OP_FOCUS)
+        cx.ops.push(cx.focus_node)
+        cx.ops.push(if cx.focus_select { 1 } else { 0 })
+        cx.focus_node = NIL
+    }
+    let i: u64 = 0
+    while i < cx.pending_free.len() {
+        let template = cx.pending_free[i]
+        let base = cx.pending_free[i + 1]
+        cx.templates[template].free.push(base)
+        cx.ops.push(OP_FREE)
+        cx.ops.push(base)
+        cx.ops.push(cx.templates[template].bound)
+        i += 2
+    }
+    cx.pending_free.clear()
+    // What nobody kept goes with the batch it arrived in.
+    let i: u64 = 0
+    while i < cx.pool.len() {
+        cx.drop_ref(cx.pool[i])
+        i += 1
+    }
+    cx.pool.clear()
+    let i: u64 = 0
+    while i < cx.released.len() {
+        cx.ops.push(OP_RELEASE)
+        cx.ops.push(cx.released[i])
+        cx.ops.push(cx.released[i + 1])
+        // The id is free again once JS has forgotten the function.
+        if cx.released[i] == RELEASE_CALLBACK { cx.free_callbacks.push(cx.released[i + 1]) }
+        i += 2
+    }
+    cx.released.clear()
+}
+
+/// (live reactive nodes, live DOM node ids). Useful for spotting leaks.
+pub fn Cx.live_counts<M, P>(cx: Cx<M, P>) -> (u64, u64) {
+    let free: u64 = 0
+    for t in cx.templates {
+        free += t.free.len() * t.bound.to_u64()
+    }
+    (cx.nodes.len() - cx.free_nodes.len(), (cx.next_node - FIRST_FREE_ID).to_u64() - free)
+}

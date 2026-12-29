@@ -1,0 +1,467 @@
+namespace board
+
+fn occurrences(text: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let k: u64 = 0
+        while k < needle.len() && text[at + k] == needle[k] {
+            k += 1
+        }
+        if k == needle.len() {
+            n += 1
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    n
+}
+
+/// The titles of the cards a column shows, in order.
+fn titles(page: str, column: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let sections = std.text.split(page, "<section class=\"column\">")
+    let pieces = std.text.split(sections[column + 1], "<h3 class=\"title\" title=\"Double-click to rename\">")
+    for i in 1..pieces.len() {
+        let end = pieces[i].find("</h3>") ?? 0
+        out.push(pieces[i][0..end].clone())
+    }
+    out
+}
+
+/// The card of a task, from `<li` to `</li>`.
+fn card_of(page: str, title: str) -> str {
+    let cards = std.text.split(page, "<li class=\"card")
+    for i in 1..cards.len() {
+        if cards[i].contains(">${title}</h3>") || cards[i].contains("<input class=\"title\" .value=\"${title}\">") {
+            let end = cards[i].find("</div></li>") ?? 0
+            return "<li class=\"card${cards[i][0..end]}</div></li>"
+        }
+    }
+    ""
+}
+
+fn send(mut m: Model, mut cx: scui.Cx<Msg, Part>, msg: Msg) needs { scui.Sys } {
+    cx.event.result = 0
+    scui.send(mut m, mut cx, msg) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+fn fire(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: str, event: str) needs { scui.Sys } {
+    scui.fire(mut m, mut cx, id, event) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+/// What the listeners and timers that exist now would send.
+fn messages(cx: scui.Cx<Msg, Part>) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    for node in cx.nodes {
+        if (node.kind == scui.K_HANDLER || node.kind == scui.K_TIMER) && node.a != scui.NIL { out.push(cx.msgs[node.a]) }
+    }
+    out
+}
+
+/// What the "Add a task" input of a column holds.
+fn task_draft(cx: scui.Cx<Msg, Part>, column: u8) -> scui.Atom {
+    let found = scui.Atom { id: scui.NIL, version: 0 }
+    for msg in messages(cx) {
+        if msg is .AddTask(at, draft) && at == column { found = draft }
+    }
+    assert found.id != scui.NIL
+    found
+}
+
+/// What the "Add a step" input of a card holds.
+fn step_draft(cx: scui.Cx<Msg, Part>, task: u32) -> scui.Atom {
+    let found = scui.Atom { id: scui.NIL, version: 0 }
+    for msg in messages(cx) {
+        if msg is .AddStep(id, draft) && id == task { found = draft }
+    }
+    assert found.id != scui.NIL
+    found
+}
+
+/// What the input holds that a title is being edited in.
+fn title_draft(cx: scui.Cx<Msg, Part>, task: u32) -> scui.Atom {
+    let found = scui.Atom { id: scui.NIL, version: 0 }
+    for msg in messages(cx) {
+        if msg is .Commit(id, draft) && id == task { found = draft }
+    }
+    assert found.id != scui.NIL
+    found
+}
+
+/// The page without what only tells that a class was once there: taking the
+/// last class away leaves an empty attribute.
+fn settled(page: str) -> str {
+    std.text.replace(page, " class=\"\"", "")
+}
+
+/// Start an app in the state `m` is in, as if it had always been that way.
+fn fresh(m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    let other = create(mut cx)
+    other.board.value = m.board.value.clone()
+    other.past.value = m.past.value.clone()
+    other.future.value = m.future.value.clone()
+    other.query.value = m.query.value.clone()
+    other.only_open.value = m.only_open.value
+    other.editing.value = m.editing.value
+    scui.boot(mut other, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+}
+
+test "text is trimmed of all whitespace" {
+    assert trim("") == ""
+    assert trim("  \t\n ") == ""
+    assert trim("a") == "a"
+    assert trim(" a b\r\n") == "a b"
+    // No-break, em and ideographic spaces, as `str::trim` of the Rust version.
+    assert trim("\u{A0}\u{2003}é 🎉\u{3000}\u{85}\u{2029}") == "é 🎉"
+    assert trim("é") == "é"
+    // A zero-width space is not whitespace.
+    assert trim(" \u{200B} ") == "\u{200B}"
+}
+
+test "the filters decide what a column shows" {
+    let board = Board.sample()
+    assert visible(board, "", false, 0).len() == 2
+    assert visible(board, "", false, 1)[1].title == "Faster startup"
+    assert visible(board, "  FONT ", false, 0)[0].title == "Try the new font"
+    // By tag, which has to match as it is written.
+    assert visible(board, "design", false, 3)[0].title == "Dark mode"
+    assert visible(board, "ui", false, 1).len() == 1
+    assert visible(board, "zzz", false, 0).is_empty()
+    // Unfinished: a step is left, or there are none.
+    assert visible(board, "", true, 0).len() == 2
+    assert visible(board, "", true, 3).is_empty()
+    board.with_step(1, 3) { s => s.done = true }
+    assert visible(board, "", true, 0)[0].title == "Try the new font"
+    board.with_task(1) { t => t.title = "ÄÉ" }
+    assert visible(board, "äé", false, 0).len() == 1
+}
+
+test "the board shows the sample" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<header><h1>Board</h1><input id=\"search\" placeholder=\"Filter by title or tag\" type=\"search\" .value=\"\"></input><label><input id=\"only-open\" type=\"checkbox\" .checked=false></input>Only unfinished</label><button disabled=\"\" id=\"undo\">Undo</button><button disabled=\"\" id=\"redo\">Redo</button><button aria-pressed=\"false\" id=\"chaos\">Chaos</button><span class=\"status\"></span></header><div class=\"bar\" title=\"7 of 11 steps done\"><div width:63%></div></div><main><section class=\"column\"><h2>Backlog <small>2</small></h2><ol><li class=\"card\" draggable=\"true\">")
+        assert page.ends_with("</ol><form><input class=\"add-task\" placeholder=\"Add a task\" .value=\"\"></input></form></section></main>")
+        assert card_of(page, "Write the release notes") == "<li class=\"card\" draggable=\"true\"><div class=\"top\"><svg aria-label=\"1 of 2 done\" class=\"ring\" role=\"img\" viewBox=\"0 0 36 36\"><circle cx=\"18\" cy=\"18\" r=\"15.9\"></circle><circle class=\"value\" cx=\"18\" cy=\"18\" pathLength=\"100\" r=\"15.9\" stroke-dasharray=\"50.0 100\"></circle><text x=\"18\" y=\"22\">1/2</text></svg><h3 class=\"title\" title=\"Double-click to rename\">Write the release notes</h3></div><p class=\"tags\"><span>#docs</span></p><ul class=\"steps\"><li class=\"done\"><label><input type=\"checkbox\" .checked=true></input>Collect changes</label></li><li><label><input type=\"checkbox\" .checked=false></input>Draft</label></li></ul><form><input class=\"add-step\" placeholder=\"Add a step\" .value=\"\"></input></form><div class=\"actions\"><button aria-label=\"Move left\" disabled=\"\">←</button><button aria-label=\"Move right\">→</button><button aria-pressed=\"false\" class=\"flag\">Urgent</button><button class=\"remove\">Delete</button></div></li>"
+        assert titles(page, 0) == ["Write the release notes", "Try the new font"]
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup"]
+        assert titles(page, 2) == ["Import from CSV"]
+        assert titles(page, 3) == ["Dark mode"]
+        assert page.contains("<h2>In progress <small>2</small></h2>")
+        assert page.contains("<p class=\"tags\"><span>#design</span><span>#ui</span></p><ul class=\"steps\"></ul>")
+        // No steps, two of three, all: the ring, and the last column ends on the right.
+        assert card_of(page, "Try the new font").contains("<svg aria-label=\"0 of 0 done\"")
+        assert card_of(page, "Try the new font").contains("stroke-dasharray=\"0.0 100\"></circle><text x=\"18\" y=\"22\">0/0</text>")
+        assert card_of(page, "Keyboard shortcuts").contains("stroke-dasharray=\"66.7 100\"></circle><text x=\"18\" y=\"22\">2/3</text>")
+        assert card_of(page, "Keyboard shortcuts").contains("<button aria-label=\"Move left\">←</button><button aria-label=\"Move right\">→</button>")
+        assert card_of(page, "Dark mode").contains("stroke-dasharray=\"100.0 100\"")
+        assert card_of(page, "Dark mode").contains("<button aria-label=\"Move left\">←</button><button aria-label=\"Move right\" disabled=\"\">→</button>")
+        assert page.contains("</label></li><li><label><input type=\"checkbox\" .checked=false></input>Émojis 🎉</label></li></ul>")
+        assert occurrences(page, "<li class=\"card\"") == 6
+        assert !page.contains("Nothing here")
+    }
+}
+
+test "add, rename, move, filter, undo" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let idle = cx.live_counts()
+
+        // The input of the first column, then Enter.
+        let draft = task_draft(cx, 0)
+        cx.event.value = "  Buy milk "
+        send(mut m, mut cx, .Draft(draft))
+        assert scui.html(cx).contains("<input class=\"add-task\" placeholder=\"Add a task\" .value=\"  Buy milk \"></input>")
+        send(mut m, mut cx, .AddTask(0, draft))
+        assert cx.event.result == scui.DISPATCH_PREVENT_DEFAULT
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font", "Buy milk"]
+        assert occurrences(page, "<input class=\"add-task\" placeholder=\"Add a task\" .value=\"\"></input>") == 4
+        assert page.contains("<h2>Backlog <small>3</small></h2>")
+        assert page.contains("<button id=\"undo\">Undo</button><button disabled=\"\" id=\"redo\">Redo</button>")
+        let id = m.board.value.tasks[6].id
+        assert id == 18
+        // Nothing but spaces is not a task.
+        cx.event.value = " \t "
+        send(mut m, mut cx, .Draft(draft))
+        send(mut m, mut cx, .AddTask(0, draft))
+        assert m.board.value.tasks.len() == 7 && m.past.value.len() == 1
+        assert scui.html(cx).contains("<input class=\"add-task\" placeholder=\"Add a task\" .value=\" \t \"></input>")
+        cx.event.value = ""
+        send(mut m, mut cx, .Draft(draft))
+
+        // A double click turns the title into an input that holds it.
+        send(mut m, mut cx, .Rename(id))
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font"]
+        assert card_of(page, "Buy milk").contains("</svg><input class=\"title\" .value=\"Buy milk\"></input></div>")
+        let title = title_draft(cx, id)
+        cx.event.value = "Buy oat milk"
+        send(mut m, mut cx, .Draft(title))
+        cx.event.key = "k"
+        send(mut m, mut cx, .RenameKey(id, title))
+        assert scui.html(cx).contains("<input class=\"title\" .value=\"Buy oat milk\"></input>")
+        cx.event.key = "Enter"
+        send(mut m, mut cx, .RenameKey(id, title))
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font", "Buy oat milk"]
+        assert !page.contains("<input class=\"title\"")
+        assert m.past.value.len() == 2
+
+        // Escape leaves the title alone, and so does an empty one.
+        send(mut m, mut cx, .Rename(id))
+        let title = title_draft(cx, id)
+        cx.event.value = "never mind"
+        send(mut m, mut cx, .Draft(title))
+        cx.event.key = "Escape"
+        send(mut m, mut cx, .RenameKey(id, title))
+        assert titles(scui.html(cx), 0)[2] == "Buy oat milk"
+        send(mut m, mut cx, .Rename(id))
+        let title = title_draft(cx, id)
+        cx.event.value = "  "
+        send(mut m, mut cx, .Draft(title))
+        send(mut m, mut cx, .Commit(id, title))
+        assert titles(scui.html(cx), 0)[2] == "Buy oat milk"
+        assert m.editing.value == 0 && m.past.value.len() == 2
+        // Leaving the input keeps what was typed. A second time, it is too late.
+        send(mut m, mut cx, .Rename(id))
+        let title = title_draft(cx, id)
+        cx.event.value = " Buy oats\u{A0}"
+        send(mut m, mut cx, .Draft(title))
+        send(mut m, mut cx, .Commit(id, title))
+        send(mut m, mut cx, .Commit(id, title))
+        assert titles(scui.html(cx), 0)[2] == "Buy oats"
+        assert m.past.value.len() == 3
+        fire(mut m, mut cx, "undo", "click")
+        assert titles(scui.html(cx), 0)[2] == "Buy oat milk"
+
+        // To the next column, where it comes last.
+        send(mut m, mut cx, .Shift(id, 1))
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font"]
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup", "Buy oat milk"]
+        assert page.contains("<button disabled=\"\" id=\"redo\">Redo</button>")
+
+        cx.event.value = " OAT"
+        fire(mut m, mut cx, "search", "input")
+        let page = scui.html(cx)
+        assert page.contains("<input id=\"search\" placeholder=\"Filter by title or tag\" type=\"search\" .value=\" OAT\"></input>")
+        assert titles(page, 0).is_empty()
+        assert titles(page, 1) == ["Buy oat milk"]
+        assert occurrences(page, "</ol><p class=\"empty\">Nothing here</p><form>") == 3
+        assert page.contains("<h2>Backlog <small>0</small></h2>") && page.contains("<h2>In progress <small>1</small></h2>")
+        cx.event.value = "design"
+        fire(mut m, mut cx, "search", "input")
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Try the new font"] && titles(page, 3) == ["Dark mode"]
+        assert occurrences(page, "Nothing here") == 2
+        cx.event.value = ""
+        fire(mut m, mut cx, "search", "input")
+        assert !scui.html(cx).contains("Nothing here")
+
+        // Dragged onto another card: before it, in its column.
+        send(mut m, mut cx, .DragStart(15))
+        let page = scui.html(cx)
+        assert occurrences(page, "<li class=\"card dragged\" draggable=\"true\">") == 1
+        assert card_of(page, "Dark mode").starts_with("<li class=\"card dragged\"")
+        send(mut m, mut cx, .AllowDrop)
+        assert cx.event.result == scui.DISPATCH_PREVENT_DEFAULT
+        send(mut m, mut cx, .DropOnCard(4))
+        assert cx.event.result == (scui.DISPATCH_PREVENT_DEFAULT | scui.DISPATCH_STOP_PROPAGATION)
+        send(mut m, mut cx, .DragEnd)
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Dark mode", "Try the new font"]
+        assert titles(page, 3).is_empty()
+        assert !page.contains("dragged")
+        assert card_of(page, "Dark mode").contains("<button aria-label=\"Move left\" disabled=\"\">←</button><button aria-label=\"Move right\">→</button>")
+        // A drop without a drag changes nothing.
+        send(mut m, mut cx, .DropOnCard(4))
+        send(mut m, mut cx, .DropOnColumn(2))
+        assert m.past.value.len() == 4
+
+        for _ in 0..4 {
+            fire(mut m, mut cx, "undo", "click")
+        }
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font"]
+        assert page.contains("<button disabled=\"\" id=\"undo\">Undo</button><button id=\"redo\">Redo</button>")
+        assert m.board.value == Board.sample()
+        // Nothing is left of what came and went.
+        assert cx.live_counts() == idle
+        fire(mut m, mut cx, "undo", "click")
+        assert m.future.value.len() == 4
+        for _ in 0..4 {
+            fire(mut m, mut cx, "redo", "click")
+        }
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Dark mode", "Try the new font"]
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup", "Buy oat milk"]
+        assert page.contains("<button id=\"undo\">Undo</button><button disabled=\"\" id=\"redo\">Redo</button>")
+        // A change after an undo: there is nothing to redo any more.
+        fire(mut m, mut cx, "undo", "click")
+        send(mut m, mut cx, .ToggleUrgent(1))
+        assert m.future.value.is_empty()
+        assert scui.html(cx).contains("<button disabled=\"\" id=\"redo\">Redo</button>")
+    }
+}
+
+test "steps, flags, drops and the filter for unfinished tasks" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+
+        // The last step of the first task.
+        cx.event.flags = scui.EVENT_CHECKED
+        send(mut m, mut cx, .ToggleStep(1, 3))
+        let page = scui.html(cx)
+        let card = card_of(page, "Write the release notes")
+        assert card.contains("<svg aria-label=\"2 of 2 done\"")
+        assert card.contains("stroke-dasharray=\"100.0 100\"></circle><text x=\"18\" y=\"22\">2/2</text>")
+        assert card.contains("<li class=\"done\"><label><input type=\"checkbox\" .checked=true></input>Draft</label></li></ul>")
+        assert page.contains("<div class=\"bar\" title=\"8 of 11 steps done\"><div width:72%></div></div>")
+
+        // Only unfinished: what has no steps stays.
+        fire(mut m, mut cx, "only-open", "input")
+        let page = scui.html(cx)
+        assert page.contains("<input id=\"only-open\" type=\"checkbox\" .checked=true></input>")
+        assert titles(page, 0) == ["Try the new font"]
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup"]
+        assert titles(page, 3).is_empty()
+        assert occurrences(page, "Nothing here") == 1
+        // Its last step done, a task goes. Undone, it is back where it was.
+        send(mut m, mut cx, .ToggleStep(9, 11))
+        assert titles(scui.html(cx), 1) == ["Keyboard shortcuts"]
+        fire(mut m, mut cx, "undo", "click")
+        let page = scui.html(cx)
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup"]
+        assert card_of(page, "Faster startup").contains("<li><label><input type=\"checkbox\" .checked=false></input>Prerender</label></li>")
+        cx.event.flags = 0
+        fire(mut m, mut cx, "only-open", "input")
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes", "Try the new font"]
+        assert !page.contains("Nothing here")
+        send(mut m, mut cx, .ToggleStep(1, 2))
+        let card = card_of(scui.html(cx), "Write the release notes")
+        assert card.contains("<ul class=\"steps\"><li class=\"\"><label><input type=\"checkbox\" .checked=false></input>Collect changes</label></li><li class=\"done\">")
+        assert card.contains("<svg aria-label=\"1 of 2 done\"")
+
+        // A step for the task that has none.
+        let draft = step_draft(cx, 4)
+        cx.event.value = " Pick one "
+        send(mut m, mut cx, .Draft(draft))
+        assert card_of(scui.html(cx), "Try the new font").contains("<input class=\"add-step\" placeholder=\"Add a step\" .value=\" Pick one \"></input>")
+        send(mut m, mut cx, .AddStep(4, draft))
+        assert cx.event.result == scui.DISPATCH_PREVENT_DEFAULT
+        let page = scui.html(cx)
+        let card = card_of(page, "Try the new font")
+        assert card.contains("<ul class=\"steps\"><li><label><input type=\"checkbox\" .checked=false></input>Pick one</label></li></ul><form><input class=\"add-step\" placeholder=\"Add a step\" .value=\"\"></input></form>")
+        assert card.contains("<svg aria-label=\"0 of 1 done\"") && card.contains("stroke-dasharray=\"0.0 100\"")
+        assert page.contains("title=\"7 of 12 steps done\"><div width:58%>")
+        send(mut m, mut cx, .AddStep(4, draft))
+        assert m.board.value.tasks[1].steps.len() == 1
+
+        send(mut m, mut cx, .ToggleUrgent(4))
+        let card = card_of(scui.html(cx), "Try the new font")
+        assert card.starts_with("<li class=\"card urgent\" draggable=\"true\">")
+        assert card.contains("<button aria-pressed=\"true\" class=\"flag\">Urgent</button>")
+        send(mut m, mut cx, .ToggleUrgent(4))
+        let card = card_of(scui.html(cx), "Try the new font")
+        assert card.starts_with("<li class=\"card\" draggable=\"true\">")
+        assert card.contains("<button aria-pressed=\"false\" class=\"flag\">Urgent</button>")
+
+        // Dropped on a column, a card goes to its end. Its own state comes along.
+        send(mut m, mut cx, .DragStart(4))
+        send(mut m, mut cx, .DropOnColumn(1))
+        assert cx.event.result == scui.DISPATCH_PREVENT_DEFAULT
+        let page = scui.html(cx)
+        assert titles(page, 0) == ["Write the release notes"]
+        assert titles(page, 1) == ["Keyboard shortcuts", "Faster startup", "Try the new font"]
+        assert !page.contains("dragged")
+        assert card_of(page, "Try the new font").contains(">Pick one</label>")
+        // Within its own column too.
+        send(mut m, mut cx, .DragStart(5))
+        send(mut m, mut cx, .DropOnColumn(1))
+        assert titles(scui.html(cx), 1) == ["Faster startup", "Try the new font", "Keyboard shortcuts"]
+        send(mut m, mut cx, .Shift(1, -1))
+        send(mut m, mut cx, .Shift(15, 1))
+        assert m.past.value.len() == 7
+
+        send(mut m, mut cx, .Remove(9))
+        send(mut m, mut cx, .Remove(9))
+        let page = scui.html(cx)
+        assert titles(page, 1) == ["Try the new font", "Keyboard shortcuts"]
+        assert page.contains("<h2>In progress <small>2</small></h2>")
+        assert page.contains("title=\"6 of 10 steps done\"><div width:60%>")
+        assert m.past.value.len() == 8
+    }
+}
+
+test "a thousand random changes leave the page a new app would show" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = create(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+
+        fire(mut m, mut cx, "chaos", "click")
+        let page = scui.html(cx)
+        assert page.contains("<button aria-pressed=\"true\" id=\"chaos\">Chaos</button><span class=\"status\"><span id=\"chaos-steps\">0</span> random changes</span></header>")
+        let tick = Msg.Undo
+        for msg in messages(cx) {
+            if msg is .Chaos(_, _) { tick = msg }
+        }
+        assert tick is .Chaos(_, _)
+
+        let most: u64 = 0
+        for round in 1..11 {
+            for _ in 0..100 {
+                send(mut m, mut cx, tick)
+            }
+            assert scui.html(cx).contains("<span id=\"chaos-steps\">${round * 100}</span> random changes")
+            assert m.past.value.len() <= 100
+            if m.board.value.tasks.len() > most { most = m.board.value.tasks.len() }
+            // A title being edited holds what it was when that began.
+            cx.event.key = "Escape"
+            send(mut m, mut cx, .RenameKey(0, scui.Atom { id: scui.NIL, version: 0 }))
+            let other: scui.Cx<Msg, Part> = scui.Cx.new()
+            fresh(m, mut other)
+            let expected = std.text.replace(scui.html(other), "<span class=\"status\"></span>", "<span class=\"status\"><span id=\"chaos-steps\">${round * 100}</span> random changes</span>")
+            let expected = std.text.replace(expected, "<button aria-pressed=\"false\" id=\"chaos\">", "<button aria-pressed=\"true\" id=\"chaos\">")
+            assert settled(scui.html(cx)) == expected
+            // Nothing is left behind. What the status shows is all there is more
+            // of: the timer, its two atoms and the view, which is four nodes.
+            let live = cx.live_counts()
+            let new = other.live_counts()
+            assert live.0 == new.0 + 5
+            assert live.1 == new.1 + 4
+        }
+        assert most > 6
+
+        fire(mut m, mut cx, "chaos", "click")
+        let page = scui.html(cx)
+        assert page.contains("<button aria-pressed=\"false\" id=\"chaos\">Chaos</button><span class=\"status\"></span></header>")
+        // Again: it starts over.
+        fire(mut m, mut cx, "chaos", "click")
+        assert scui.html(cx).contains("<span id=\"chaos-steps\">0</span> random changes")
+        fire(mut m, mut cx, "chaos", "click")
+
+        // Undone all the way and without filters, it is as it was.
+        while !m.past.value.is_empty() {
+            fire(mut m, mut cx, "undo", "click")
+        }
+        cx.event.value = ""
+        fire(mut m, mut cx, "search", "input")
+        cx.event.flags = 0
+        fire(mut m, mut cx, "only-open", "input")
+        let other: scui.Cx<Msg, Part> = scui.Cx.new()
+        fresh(m, mut other)
+        assert settled(scui.html(cx)) == scui.html(other)
+        assert cx.live_counts() == other.live_counts()
+    }
+}

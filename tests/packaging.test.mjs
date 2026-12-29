@@ -8,7 +8,7 @@ let browser;
 before(async () => { browser = await launch(); });
 after(() => browser?.close());
 
-test('an offline build works without a network, and answers requests in Rust', async (t) => {
+test('an offline build works without a network, and answers requests in wasm', async (t) => {
   const server = await host('tests/app', { dev: false, offline: true });
   t.after(() => server.close());
   const context = await browser.newContext();

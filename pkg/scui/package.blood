@@ -1,0 +1,11 @@
+/// super-crunch-ui: a UI framework that keeps all application logic in
+/// WebAssembly. `shim.c` holds what Blood cannot express: imports from the
+/// `ww` module, and the few exports whose memory has to stay at one address.
+Package {
+    name: "scui"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["scui_*"]
+        common: Link { c_sources: ["shim.c"] }
+    }
+}

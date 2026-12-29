@@ -8,7 +8,7 @@ const read = async (name) => JSON.parse(await readFile(join(RESULTS, `${name}.js
 
 /** [{ title, note, columns, rows: [[label, ...numbers]], digits, best }] */
 export async function tables() {
-  const [tracker, rows, grid, load, bridge] = await Promise.all(['tracker', 'rows', 'grid', 'load', 'bridge'].map(read));
+  const [tracker, rows, grid, load, bridge, size] = await Promise.all(['tracker', 'rows', 'grid', 'load', 'bridge', 'size'].map(read));
   const out = [];
   const add = (group, title, note, data, labelKey, pick, digits, best = 'low') => {
     const columns = Object.keys(data[0]).filter((k) => k !== labelKey);
@@ -54,14 +54,23 @@ export async function tables() {
     add('Loading the grid', 'Transferred', 'Kilobytes, compressed.', load.summary.slice(0, 1).map((r) => ({ ...r, load: 'whole page' })), 'load', (v) => v.kB, 0);
   }
   if (bridge) {
+    // Results from before the Rust version was measured next to it have no `rust`.
+    const rust = bridge.rust ?? {};
     out.push({
-      group: 'Browser API calls', title: 'One call', note: 'Nanoseconds.', digits: 0, best: 'low',
-      columns: ['from JS', 'from wasm', 'queued in wasm'],
+      group: 'Browser API calls', title: 'One call', digits: 0, best: 'low',
+      note: 'Nanoseconds. In the Rust version JS may call the app back during any call. In this one that is a kind of call of its own, and costs more.',
+      columns: ['from JS', 'super-crunch-ui', 'super-crunch-ui (Rust)'],
       rows: [
-        ['Math.abs(x), with a result', bridge.js.withResult, bridge.wasm.withResult, null],
-        ['context.moveTo(x, y), without', bridge.js.noResult, bridge.wasm.noResult, bridge.wasm.queued],
+        ['Math.abs(x), with a result', bridge.js.withResult, bridge.wasm.withResult, rust.withResult ?? null],
+        ['context.moveTo(x, y), without', bridge.js.noResult, bridge.wasm.noResult, rust.noResult ?? null],
+        ['the same, queued to run with the batch', null, bridge.wasm.queued, rust.queued ?? null],
+        ['the same, where JS may call the app back', null, bridge.wasm.reentrant ?? null, rust.noResult ?? null],
       ],
     });
+  }
+  if (size) {
+    add('Size of the wasm module', 'As built', 'Kilobytes, production builds of the examples.', size.summary, 'app', (v) => v.kB, 1);
+    add('Size of the wasm module', 'Compressed', 'Kilobytes with Brotli, as a server sends it.', size.summary, 'app', (v) => v.brotli, 1);
   }
   const first = tracker ?? rows;
   const environment = first && `${first.cpu}, headless Chromium ${first.browser}, ${first.date.slice(0, 10)}`;

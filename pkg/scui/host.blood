@@ -1,0 +1,345 @@
+// The other side of the wasm boundary, and the functions an app's exports call.
+//
+// `shim.c` has the imports. An app's own code runs in three places: `init` and
+// `update`, which may use `Sys` (and through it all of JS), and `view` and
+// `render`, which are pure. What pure code asks of the host (a timer, focus)
+// is written down and done when the batch ends.
+//
+// JS can call wasm while wasm is waiting for JS: a callback given to
+// `Array.map`, an event that a call fires. Such a nested call becomes part of
+// the batch that is already open, and the outermost call ends it.
+namespace scui
+
+pub extern service Sys {
+    /// `performance.now()`.
+    fn now() -> f64 = "scui_now"
+    fn timer_start(id: u32, kind: u32, ms: f64) = "scui_timer_start"
+    fn timer_stop(id: u32) = "scui_timer_stop"
+    fn log(text: [u8], is_error: u32) = "scui_log"
+    fn state_get() -> u64 = "scui_state_get"
+    fn state_set(handle: u64) = "scui_state_set"
+    fn publish(ops: [u32], strings: [u8], after: u32) = "scui_publish"
+    fn published(word: u32) -> u32 = "scui_published"
+    fn event_word(index: u32) -> u32 = "scui_event_word"
+    fn event_float(at: u32) -> f64 = "scui_event_float"
+    fn event_bytes(mut to: [u8], at: u32) = "scui_event_bytes"
+    /// Whether this is a development build, which keeps the mirror up to date.
+    fn verify() -> u32 = "scui_verify"
+
+    // Calls into JS. See js.blood.
+    /// One address for good for a name, as JS remembers names by address.
+    fn intern(name: [u8]) -> u32 = "scui_intern"
+    fn arg_reset() = "scui_arg_reset"
+    fn arg_word(word: u32) = "scui_arg_word"
+    fn arg_number(value: f64) = "scui_arg_number"
+    fn arg_bigint(value: i64) = "scui_arg_bigint"
+    fn arg_text(text: [u8]) = "scui_arg_text"
+    fn arg_name(name: [u8]) = "scui_arg_name"
+    fn arg_u8s(kind: u32, data: [u8], elements: u32) = "scui_arg_typed"
+    fn arg_u16s(kind: u32, data: [u16], elements: u32) = "scui_arg_typed"
+    fn arg_u32s(kind: u32, data: [u32], elements: u32) = "scui_arg_typed"
+    fn arg_f32s(kind: u32, data: [f32], elements: u32) = "scui_arg_typed"
+    fn arg_f64s(kind: u32, data: [f64], elements: u32) = "scui_arg_typed"
+    fn arg_finish() -> u32 = "scui_arg_finish"
+    fn invoke(op: u32, target: u32, name: [u8]) -> u32 = "scui_invoke"
+    fn result_tag() -> u32 = "scui_result_tag"
+    fn result_low() -> u32 = "scui_result_low"
+    fn result_high() -> u32 = "scui_result_high"
+    fn result_number() -> f64 = "scui_result_number"
+    fn result_bigint() -> i64 = "scui_result_bigint"
+    fn result_text(mut to: [u8]) = "scui_result_text"
+    fn raw_load(block: u32, index: u32) -> u32 = "scui_raw_load"
+    fn raw_free(block: u32, count: u32) = "scui_raw_free"
+    fn copy_from_js(object: u32, offset: u32, mut to: [u8]) = "scui_copy_from_js"
+    fn copy_to_js(object: u32, offset: u32, from: [u8]) = "scui_copy_to_js"
+    fn worker_start(entry: u32) -> u32 = "scui_worker_start"
+}
+
+/// Everything an app is between two calls from JS.
+pub struct State<A, M, P> {
+    pub m: A
+    pub cx: Cx<M, P>
+}
+
+/// Write to the browser's console.
+pub fn log(message: str) needs { Sys } {
+    Sys.log(message, 0)
+}
+
+pub fn log_error(message: str) needs { Sys } {
+    Sys.log(message, 1)
+}
+
+fn event_text(at: u32, len: u32) -> str needs { Sys } {
+    if len == 0 { return "" }
+    let bytes: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for _ in 0..len {
+        bytes.push(0)
+    }
+    Sys.event_bytes(mut bytes, at)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Close the batch: run what changed until nothing does, then tell JS where
+/// the ops are.
+pub fn finish<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    loop {
+        flush(mut m, mut cx)
+        for i in 0..cx.cleanups.len() {
+            let k = cx.cleanups[i]
+            cx.posted.push(cx.msgs[k].clone())
+            cx.free_msgs.push(k)
+        }
+        cx.cleanups.clear()
+        if cx.posted.is_empty() { break }
+        let posted = std.mem.take(mut cx.posted)
+        let saved = cx.enter(NIL, 0, NIL)
+        for msg in move posted {
+            update(mut m, mut cx, move msg)
+        }
+        cx.leave(saved)
+    }
+    // Listeners of what went away. Before anything is released: JS needs the
+    // function itself to remove it.
+    let i: u64 = 0
+    while i < cx.unlisten.len() {
+        let target = cx.unlisten[i]
+        cx.ops.push(OP_INVOKE)
+        cx.ops.push(INVOKE_CALL)
+        cx.ops.push(target)
+        if cx.unlisten[i + 1] == NIL {
+            // `scui.js.finally`: the method named there, without arguments.
+            cx.ops.push(cx.unlisten[i + 2])
+            cx.ops.push(cx.unlisten[i + 3])
+            cx.ops.push(0)
+            cx.drop_ref(target)
+            i += 4
+            continue
+        }
+        cx.ops.push(Sys.intern("removeEventListener"))
+        cx.ops.push(19)
+        cx.ops.push(5)
+        cx.ops.push(VALUE_STATIC)
+        cx.ops.push(cx.unlisten[i + 2])
+        cx.ops.push(cx.unlisten[i + 3])
+        cx.ops.push(VALUE_CALLBACK)
+        cx.ops.push(cx.unlisten[i + 1])
+        cx.drop_ref(target)
+        i += 4
+    }
+    cx.unlisten.clear()
+    cx.end_batch()
+    for i in 0..cx.commands.len() {
+        let c = cx.commands[i]
+        if c.kind == COMMAND_TIMER_STOP {
+            Sys.timer_stop(c.id)
+        } else {
+            Sys.timer_start(c.id, c.kind, c.ms)
+        }
+    }
+    cx.commands.clear()
+    if Sys.verify() != 0 { cx.mirror.apply(cx.ops, cx.strings) }
+    Sys.publish(cx.ops, cx.strings, if cx.after.is_empty() { 0 } else { 1 })
+}
+
+/// Build the app's view and put it in the root element.
+pub fn run_start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let mark = cx.result.len()
+    App.view(mut m, mut cx)
+    let i = mark
+    while i < cx.result.len() {
+        let view = cx.result[i]
+        cx.insert_view(view, ROOT_ANCHOR)
+        i += 1
+    }
+    cx.result.truncate(mark)
+    finish(mut m, mut cx, update)
+}
+
+/// Run the handlers on an event's path. Ids whose handler is gone are skipped.
+pub fn run_handlers<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, handlers: Vec<u32>, update: (mut A, mut Cx<M, P>, move M) -> ()) {
+    for packed in handlers {
+        let id = packed & (MAX_SLOTS - 1)
+        if id >= cx.nodes.len() { continue }
+        let n = cx.nodes[id]
+        if n.kind != K_HANDLER || (n.version & 0xFF) != (packed >> SLOT_BITS) { continue }
+        // What it creates belongs to the view it is part of.
+        let saved = cx.enter(n.owner, cx.version_of(n.owner), NIL)
+        if n.a != NIL {
+            let msg = cx.msgs[n.a].clone()
+            update(mut m, mut cx, move msg)
+        }
+        if n.b != NIL && cx.alive(id, n.version) { cx.notify(n.b) }
+        cx.leave(saved)
+        if (cx.event.result & DISPATCH_STOP_PROPAGATION) != 0 { break }
+    }
+}
+
+fn run_timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) {
+    if id < cx.nodes.len() && cx.nodes[id].kind == K_TIMER {
+        let n = cx.nodes[id]
+        let msg = cx.msgs[n.a].clone()
+        let saved = cx.enter(n.owner, cx.version_of(n.owner), NIL)
+        update(mut m, mut cx, move msg)
+        cx.leave(saved)
+        if n.b == 0 { cx.dispose(id, n.version) }
+    }
+}
+
+fn run_after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) {
+    let after = std.mem.take(mut cx.after)
+    for a in move after {
+        if a.owner == NIL || cx.alive(a.owner, a.version) {
+            let saved = cx.enter(a.owner, a.version, NIL)
+            update(mut m, mut cx, move a.msg)
+            cx.leave(saved)
+        }
+    }
+}
+
+// ---- what an app's exports call -----------------------------------------------------------
+//
+// Each takes the state out of its box, does its work, and puts it back. The
+// type arguments name the app's model, message and part types.
+//
+// JS can call these while an earlier call is still running: an event fired
+// by `element.click()`, a callback that `array.map` runs. `scui.js` puts the
+// state back in the box for the time of a call into JS, so that the inner
+// call finds it. The leaf calls do not, and then the inner call is refused.
+
+fn refused() needs { Sys } {
+    log_error("super-crunch-ui: JS called the app during a call that was made with one of the `_leaf` functions of scui.js, and was ignored. Make that call with scui.js.call or scui.js.run instead.")
+}
+
+/// `ww_start`: after `init` has made the model.
+pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
+    Sys.state_set(handle)
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return }
+    run_start(mut s.m, mut s.cx, update)
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+}
+
+/// `ww_worker` and `ww_service_worker`: the same app without a page. `m` is
+/// what the worker keeps between messages; there is no view.
+pub fn start_worker<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
+    Sys.state_set(handle)
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return }
+    finish(mut s.m, mut s.cx, update)
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+}
+
+/// `ww_dispatch`: handle the event in the buffer. Returns dispatch flags.
+pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return 0 }
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
+        refused()
+        return 0
+    }
+    let outermost = s.cx.depth == 0
+    if outermost { s.cx.begin_batch() }
+    let count = Sys.event_word(0)
+    let key_len = Sys.event_word(3)
+    let value_len = Sys.event_word(4)
+    let strings = EVENT_HEADER + count * 4
+    let handlers: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        handlers.push(Sys.event_word(EVENT_HEADER / 4 + i))
+    }
+    let event = Event {
+        flags: Sys.event_word(1)
+        button: Sys.event_word(2)
+        client_x: Sys.event_float(24)
+        client_y: Sys.event_float(32)
+        delta_y: Sys.event_float(40)
+        key: event_text(strings, key_len)
+        value: event_text(strings + key_len, value_len)
+    }
+    // An event inside an event: the outer one goes on afterwards.
+    let outer = std.mem.replace(mut s.cx.event, move event)
+    run_handlers(mut s.m, mut s.cx, handlers, update)
+    let flags = s.cx.event.result
+    if outermost {
+        finish(mut s.m, mut s.cx, update)
+    } else {
+        s.cx.event = outer
+    }
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+    flags
+}
+
+/// `ww_timer`.
+pub fn timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return }
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
+        refused()
+        return
+    }
+    let outermost = s.cx.depth == 0
+    if outermost { s.cx.begin_batch() }
+    run_timer(mut s.m, mut s.cx, id, update)
+    if outermost { finish(mut s.m, mut s.cx, update) }
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+}
+
+/// `ww_after_update`.
+pub fn after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return }
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
+        refused()
+        return
+    }
+    let outermost = s.cx.depth == 0
+    if outermost { s.cx.begin_batch() }
+    run_after_update(mut s.m, mut s.cx, update)
+    if outermost { finish(mut s.m, mut s.cx, update) }
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+}
+
+fn no_answer(block: u32, count: u32) -> u32 needs { Sys } {
+    Sys.raw_free(block, count)
+    Sys.arg_reset()
+    Sys.arg_finish()
+}
+
+/// `ww_callback`: JS called a function made by `scui.js.callback`. Returns
+/// the address of what it answered.
+pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return no_answer(block, count) }
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
+        refused()
+        return no_answer(block, count)
+    }
+    let outermost = s.cx.depth == 0
+    if outermost { s.cx.begin_batch() }
+    let reply = scui.js.run_callback(mut s.m, mut s.cx, id, block, count, update)
+    // An object in the answer has to outlive the batch that ends here.
+    let kept: u32 = if reply is .Object(o) { o.id } else { 0 }
+    s.cx.retain(kept)
+    if outermost { finish(mut s.m, mut s.cx, update) }
+    // Last: JS reads the answer before anything else can use this buffer.
+    Sys.arg_reset()
+    s.cx.arg_queued = false
+    scui.js.arg(mut s.cx, reply)
+    s.cx.drop_ref(kept)
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+    Sys.arg_finish()
+}
+
+/// `ww_mirror`: whether the mirror is kept. If so, JS finds it where the batch
+/// usually is.
+pub fn mirror<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>() -> u32 needs { Sys } {
+    if Sys.verify() == 0 { return 0 }
+    let handle = Sys.state_get()
+    if handle == 0 { return 1 }
+    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return 1 }
+    s.cx.mirror.serialize()
+    Sys.publish(s.cx.mirror.words, s.cx.mirror.heap, if s.cx.after.is_empty() { 0 } else { 1 })
+    std.hot.box_put<State<A, M, P>>(handle, move s)
+    1
+}

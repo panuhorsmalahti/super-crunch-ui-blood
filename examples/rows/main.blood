@@ -1,0 +1,216 @@
+// The table from js-framework-benchmark, used by `npm run bench`.
+namespace rows
+
+const ADJECTIVES: [str; 25] = [
+    "pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant",
+    "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable", "important", "inexpensive",
+    "cheap", "expensive", "fancy",
+]
+const COLORS: [str; 11] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black", "orange"]
+const NOUNS: [str; 13] = [
+    "table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard",
+]
+
+const BUTTON: u32 = 0
+const ROW: u32 = 1
+const APP: u32 = 2
+
+@derive(Eq)
+pub struct Row {
+    pub id: u32
+    pub label: str
+}
+
+pub struct Model {
+    pub next_id: u32
+    pub seed: u32
+    pub rows: scui.Signal<Vec<Row>>
+    pub selected: scui.Selector
+}
+
+@derive(Copy)
+pub enum Msg {
+    Run
+    RunLots
+    Add
+    Update
+    Clear
+    SwapRows
+    Select(u32)
+    Remove(u32)
+}
+
+@derive(Copy)
+pub enum Part {
+    Rows
+    Selected(u32)
+    Label
+}
+
+/// The same generator as in the other implementations, so that all of them
+/// render the same text.
+@overflow(wrap)
+fn pick(mut m: Model, count: u64) -> u64 {
+    m.seed = m.seed * 1_664_525 + 1_013_904_223
+    (m.seed >> 8).to_u64() % count
+}
+
+fn make(mut m: Model, count: u64) -> Vec<Row> {
+    let rows: Vec<Row> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let id = m.next_id
+        m.next_id += 1
+        let adjective = pick(mut m, 25)
+        let color = pick(mut m, 11)
+        let noun = pick(mut m, 13)
+        rows.push(Row { id, label: "${ADJECTIVES[adjective]} ${COLORS[color]} ${NOUNS[noun]}" })
+    }
+    rows
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    Model { next_id: 1, seed: 1, rows: cx.signal([]), selected: cx.selector() }
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Run => {
+            let rows = make(mut m, 1_000)
+            m.rows.set(mut cx, move rows)
+        }
+        .RunLots => {
+            let rows = make(mut m, 10_000)
+            m.rows.set(mut cx, move rows)
+        }
+        .Add => {
+            let more = make(mut m, 1_000)
+            for row in move more {
+                m.rows.value.push(move row)
+            }
+            m.rows.touch(mut cx)
+        }
+        .Update => {
+            let i: u64 = 0
+            while i < m.rows.value.len() {
+                m.rows.value[i].label.push(" !!!")
+                i += 10
+            }
+            m.rows.touch(mut cx)
+        }
+        .Clear => m.rows.set(mut cx, [])
+        .SwapRows => {
+            if m.rows.value.len() > 998 { m.rows.value.swap(1, 998) }
+            m.rows.touch(mut cx)
+        }
+        .Select(id) => m.selected.select(mut cx, id.to_u64())
+        .Remove(id) => {
+            m.rows.value.retain { r => r.id != id }
+            m.rows.touch(mut cx)
+        }
+    }
+}
+
+fn button(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: str, text: str, msg: Msg) {
+    cx.view(BUTTON)
+    cx.open("div")
+    cx.attr("class", "col-sm-6 smallpad")
+    cx.open("button")
+    cx.attr("type", "button")
+    cx.attr("class", "btn btn-primary btn-block")
+    cx.set_attr("id", id)
+    cx.on("click", msg)
+    cx.say(text)
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn row(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u64) {
+    let id = m.rows.value[index].id
+    cx.view(ROW)
+    cx.open("tr")
+    cx.bind_class("danger", .Selected(id))
+    cx.open("td")
+    cx.attr("class", "col-md-1")
+    cx.say_u64(id.to_u64())
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "col-md-4")
+    cx.open("a")
+    cx.on("click", .Select(id))
+    cx.bind_text(.Label)
+    cx.close()
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "col-md-1")
+    cx.open("a")
+    cx.on("click", .Remove(id))
+    cx.open("span")
+    cx.attr("class", "glyphicon glyphicon-remove")
+    cx.attr("aria-hidden", "true")
+    cx.close()
+    cx.close()
+    cx.close()
+    cx.open("td")
+    cx.attr("class", "col-md-6")
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        cx.view(APP)
+        cx.open("div")
+        cx.attr("class", "container")
+        cx.open("div")
+        cx.attr("class", "jumbotron")
+        cx.open("h1")
+        cx.text("super-crunch-ui")
+        cx.close()
+        cx.open("div")
+        cx.attr("class", "row")
+        let _ = cx.hole()
+        button(mut m, mut cx, "run", "Create 1,000 rows", .Run)
+        let _ = cx.hole()
+        button(mut m, mut cx, "runlots", "Create 10,000 rows", .RunLots)
+        let _ = cx.hole()
+        button(mut m, mut cx, "add", "Append 1,000 rows", .Add)
+        let _ = cx.hole()
+        button(mut m, mut cx, "update", "Update every 10th row", .Update)
+        let _ = cx.hole()
+        button(mut m, mut cx, "clear", "Clear", .Clear)
+        let _ = cx.hole()
+        button(mut m, mut cx, "swaprows", "Swap Rows", .SwapRows)
+        cx.close()
+        cx.close()
+        cx.open("table")
+        cx.attr("class", "table table-hover table-striped test-data")
+        cx.open("tbody")
+        cx.attr("id", "tbody")
+        scui.slot(mut m, mut cx, .Rows)
+        cx.close()
+        cx.close()
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Rows => {
+                for row in m.rows.get(mut cx) {
+                    cx.key_stamped(row.id.to_u64(), scui.mix_text(0, row.label))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => row(mut m, mut cx, index) }
+            }
+            .Selected(id) => {
+                let chosen = m.selected.is(mut cx, id.to_u64())
+                cx.put_bool(chosen)
+            }
+            .Label => {
+                let index = cx.row()
+                cx.put(m.rows.value[index].label)
+            }
+        }
+    }
+}

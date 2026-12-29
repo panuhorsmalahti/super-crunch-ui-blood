@@ -1,0 +1,821 @@
+// A task board. It exists to exercise the framework: nested keyed lists, rows
+// that move between lists, inline editing, undo, derived state, SVG, timers.
+namespace board
+
+const T_APP: u32 = 0
+const T_CHAOS: u32 = 1
+const T_COLUMN: u32 = 2
+const T_EMPTY: u32 = 3
+const T_CARD: u32 = 4
+const T_RING: u32 = 5
+const T_TITLE: u32 = 6
+const T_RENAME: u32 = 7
+const T_TAG: u32 = 8
+const T_STEP: u32 = 9
+
+/// The input a title is edited in: there is one at a time.
+const RENAME: u32 = 0
+
+const CHAOS_SEED: u32 = 0x9E37_79B9
+const CHAOS_QUERIES: [str; 5] = ["", "", "a", "design", "zzz"]
+
+pub struct Model {
+    pub board: scui.Signal<Board>
+    pub past: scui.Signal<Vec<Board>>
+    pub future: scui.Signal<Vec<Board>>
+    pub query: scui.Signal<str>
+    pub only_open: scui.Signal<bool>
+    /// The id of the task whose title is being edited, or 0.
+    pub editing: scui.Signal<u32>
+    /// The id of the task being dragged, or 0.
+    pub dragged: scui.Signal<u32>
+    pub chaotic: scui.Signal<bool>
+    /// Steps that are done, and all of them.
+    pub totals: scui.Memo<(u64, u64)>
+    /// Per column, the tasks that pass the filters.
+    pub visible: Vec<scui.Memo<Vec<Task>>>
+}
+
+@derive(Copy)
+pub enum Msg {
+    Search
+    SetOnlyOpen
+    Undo
+    Redo
+    ToggleChaos
+    /// One random change. The atoms count them, and hold the generator's state.
+    Chaos(scui.Atom, scui.Atom)
+    /// What an input holds changed: a draft follows it.
+    Draft(scui.Atom)
+    // A column.
+    AllowDrop
+    DropOnColumn(u8)
+    AddTask(u8, scui.Atom)
+    // A card, by the id of its task.
+    DragStart(u32)
+    DragEnd
+    DropOnCard(u32)
+    Rename(u32)
+    RenameKey(u32, scui.Atom)
+    Commit(u32, scui.Atom)
+    ToggleStep(u32, u32)
+    AddStep(u32, scui.Atom)
+    Shift(u32, i64)
+    ToggleUrgent(u32)
+    Remove(u32)
+}
+
+/// What a card shows of its task.
+@derive(Copy)
+pub enum Field {
+    Urgent
+    Title
+    First
+    Last
+    RingLabel
+    RingDash
+    RingText
+}
+
+@derive(Copy)
+pub enum Part {
+    // Memos.
+    Totals
+    Visible(u8)
+    // The page.
+    Query
+    OnlyOpen
+    NoPast
+    NoFuture
+    Chaotic
+    Status
+    ChaosSteps(scui.Atom)
+    BarTitle
+    BarWidth
+    // A column.
+    Count(u8)
+    Cards(u8)
+    Empty(u8)
+    Draft(scui.Atom)
+    // A card: its column, and for what does not come with the row, its task.
+    Card(u8, Field)
+    Dragged(u32)
+    Title(u8, u32)
+    Tags(u8)
+    Steps(u8, u32)
+    // A step, by the ids of its task and itself.
+    StepDone(u32, u32)
+    StepText(u32, u32)
+}
+
+/// How many bytes of whitespace `text` has at `at`, where a character starts.
+fn space_at(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    if (b >= 9 && b <= 13) || b == 32 { return 1 }
+    if b == 0xC2 && at + 1 < text.len() && (text[at + 1] == 0x85 || text[at + 1] == 0xA0) { return 2 }
+    if at + 2 < text.len() {
+        let c = text[at + 1]
+        let d = text[at + 2]
+        if b == 0xE1 && c == 0x9A && d == 0x80 { return 3 }
+        if b == 0xE2 && c == 0x80 && ((d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF) { return 3 }
+        if b == 0xE2 && c == 0x81 && d == 0x9F { return 3 }
+        if b == 0xE3 && c == 0x80 && d == 0x80 { return 3 }
+    }
+    0
+}
+
+/// Where `text` without the whitespace around it starts and ends.
+fn trimmed(text: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    while start < text.len() {
+        let n = space_at(text, start)
+        if n == 0 { break }
+        start += n
+    }
+    let end = text.len()
+    while end > start {
+        // Where the last character starts.
+        let at = end - 1
+        while at > start && (text[at] & 0xC0) == 0x80 {
+            at -= 1
+        }
+        if space_at(text, at) != end - at { break }
+        end = at
+    }
+    (start, end)
+}
+
+/// `text` without the whitespace around it. `std.text.trim` only knows the
+/// ASCII kind; this knows all that Unicode calls whitespace.
+pub fn trim(text: str) -> str {
+    let range = trimmed(text)
+    text[range.0..range.1].clone()
+}
+
+/// The tasks of a column that pass the filters.
+pub fn visible(board: Board, query: str, only_open: bool, column: u64) -> Vec<Task> {
+    let query = std.text.lower(trim(query))
+    let out: Vec<Task> = []
+    for task in board.tasks {
+        if task.column != column { continue }
+        if !query.is_empty() && !std.text.lower(task.title).contains(query) {
+            let tagged = false
+            for tag in task.tags {
+                if tag.contains(query) {
+                    tagged = true
+                    break
+                }
+            }
+            if !tagged { continue }
+        }
+        if only_open && !task.steps.is_empty() {
+            let open = false
+            for step in task.steps {
+                if !step.done {
+                    open = true
+                    break
+                }
+            }
+            if !open { continue }
+        }
+        out.push(task.clone())
+    }
+    out
+}
+
+/// What a step shows, as one number: when it is the same, the row is up to date.
+fn step_stamp(step: Step) -> u64 {
+    scui.mix_text(scui.mix(step.id.to_u64(), if step.done { 1 } else { 0 }), step.text)
+}
+
+/// The same for a card.
+fn task_stamp(task: Task) -> u64 {
+    let s = scui.mix(task.id.to_u64(), task.column)
+    s = scui.mix(s, if task.urgent { 1 } else { 0 })
+    s = scui.mix_text(s, task.title)
+    s = scui.mix(s, task.tags.len())
+    for tag in task.tags {
+        s = scui.mix_text(s, tag)
+    }
+    s = scui.mix(s, task.steps.len())
+    for step in task.steps {
+        s = scui.mix(s, step_stamp(step))
+    }
+    s
+}
+
+/// How many steps of a task are done, and how many it has.
+fn progress(task: Task) -> (u64, u64) {
+    let done: u64 = 0
+    for step in task.steps {
+        if step.done { done += 1 }
+    }
+    (done, task.steps.len())
+}
+
+/// Where a step is: the index of its task, and its own in the task.
+fn find_step(board: Board, task: u32, step: u32) -> Option<(u64, u64)> {
+    let .Some(at) = board.position(task) else { return .None }
+    for i in 0..board.tasks[at].steps.len() {
+        if board.tasks[at].steps[i].id == step { return .Some((at, i)) }
+    }
+    .None
+}
+
+pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
+    create(mut cx)
+}
+
+/// The app's state, with the sample board.
+pub fn create(mut cx: scui.Cx<Msg, Part>) -> Model {
+    let visible: Vec<scui.Memo<Vec<Task>>> = []
+    for column in 0..COLUMNS.len() {
+        visible.push(cx.memo(.Visible(column.to_u8()), []))
+    }
+    Model {
+        board: cx.signal(Board.sample())
+        past: cx.signal([])
+        future: cx.signal([])
+        query: cx.signal("")
+        only_open: cx.signal(false)
+        editing: cx.signal(0)
+        dragged: cx.signal(0)
+        chaotic: cx.signal(false)
+        totals: cx.memo(.Totals, (0, 0))
+        visible
+    }
+}
+
+/// Every change to the board goes through here, so all of them can be undone.
+fn change(mut m: Model, mut cx: scui.Cx<Msg, Part>, f: (mut Board) -> ()) {
+    let before = m.board.value.clone()
+    f(mut m.board.value)
+    m.board.touch(mut cx)
+    if m.board.value != before {
+        m.past.value.push(move before)
+        if m.past.value.len() > 100 {
+            let _ = m.past.value.try_remove(0)
+        }
+        m.past.touch(mut cx)
+        if !m.future.value.is_empty() {
+            m.future.value.clear()
+            m.future.touch(mut cx)
+        }
+    }
+}
+
+fn undo(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    let .Some(board) = m.past.value.try_pop() else { return }
+    let current = std.mem.replace(mut m.board.value, move board)
+    m.future.value.push(move current)
+    m.past.touch(mut cx)
+    m.future.touch(mut cx)
+    m.board.touch(mut cx)
+}
+
+fn redo(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    let .Some(board) = m.future.value.try_pop() else { return }
+    let current = std.mem.replace(mut m.board.value, move board)
+    m.past.value.push(move current)
+    m.past.touch(mut cx)
+    m.future.touch(mut cx)
+    m.board.touch(mut cx)
+}
+
+/// The title being edited becomes the task's, unless it is empty.
+fn commit(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: u32, draft: scui.Atom) {
+    if m.editing.value != id { return }
+    m.editing.set(mut cx, 0)
+    let title = trim(draft.peek_text(mut cx))
+    if !title.is_empty() {
+        change(mut m, mut cx) { b => b.with_task(id) { t => t.title = title.clone() } }
+    }
+}
+
+pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { scui.Sys } {
+    match msg {
+        .Search => {
+            let query = cx.event.value.clone()
+            m.query.set(mut cx, move query)
+        }
+        .SetOnlyOpen => {
+            let on = cx.event.checked()
+            m.only_open.set(mut cx, on)
+        }
+        .Undo => undo(mut m, mut cx)
+        .Redo => redo(mut m, mut cx)
+        .ToggleChaos => {
+            let on = !m.chaotic.value
+            m.chaotic.set(mut cx, on)
+        }
+        .Chaos(steps, state) => {
+            let seed = state.peek_int(mut cx).to_u32()
+            match next(mut seed) % 24 {
+                0 => undo(mut m, mut cx)
+                1 => redo(mut m, mut cx)
+                2 => {
+                    let on = next(mut seed) % 3 == 0
+                    m.only_open.set(mut cx, on)
+                }
+                3 => {
+                    let query = CHAOS_QUERIES[next(mut seed) % 5]
+                    m.query.set(mut cx, query)
+                }
+                4 => {
+                    let count = m.board.value.tasks.len()
+                    let pick = next(mut seed).to_u64() % (count + 1)
+                    let id = if pick < count { m.board.value.tasks[pick].id } else { 0 }
+                    m.editing.set(mut cx, id)
+                }
+                _ => change(mut m, mut cx) { b => b.random_change(mut seed) }
+            }
+            state.set_int(mut cx, seed.to_i64())
+            let done = steps.peek_int(mut cx)
+            steps.set_int(mut cx, done + 1)
+        }
+        .Draft(draft) => {
+            let text = cx.event.value.clone()
+            draft.set_text(mut cx, text)
+        }
+        .AllowDrop => cx.prevent_default()
+        .DropOnColumn(column) => {
+            cx.prevent_default()
+            let moved = m.dragged.value
+            if moved != 0 {
+                change(mut m, mut cx) { b => b.move_to_end(moved, column.to_u64()) }
+            }
+            m.dragged.set(mut cx, 0)
+        }
+        .AddTask(column, draft) => {
+            cx.prevent_default()
+            let title = trim(draft.peek_text(mut cx))
+            if !title.is_empty() {
+                change(mut m, mut cx) { b =>
+                    let _ = b.add_task(column.to_u64(), title)
+                }
+                draft.set_text(mut cx, "")
+            }
+        }
+        .DragStart(id) => m.dragged.set(mut cx, id)
+        .DragEnd => m.dragged.set(mut cx, 0)
+        .DropOnCard(id) => {
+            cx.prevent_default()
+            cx.stop_propagation()
+            let moved = m.dragged.value
+            if moved != 0 {
+                change(mut m, mut cx) { b => b.place_before(moved, id) }
+            }
+            m.dragged.set(mut cx, 0)
+        }
+        .Rename(id) => m.editing.set(mut cx, id)
+        .RenameKey(id, draft) => {
+            if cx.event.key == "Enter" {
+                commit(mut m, mut cx, id, draft)
+            } else if cx.event.key == "Escape" {
+                m.editing.set(mut cx, 0)
+            }
+        }
+        .Commit(id, draft) => commit(mut m, mut cx, id, draft)
+        .ToggleStep(task, step) => {
+            let done = cx.event.checked()
+            change(mut m, mut cx) { b => b.with_step(task, step) { s => s.done = done } }
+        }
+        .AddStep(id, draft) => {
+            cx.prevent_default()
+            let text = trim(draft.peek_text(mut cx))
+            if !text.is_empty() {
+                change(mut m, mut cx) { b =>
+                    let _ = b.add_step(id, text)
+                }
+                draft.set_text(mut cx, "")
+            }
+        }
+        .Shift(id, by) => change(mut m, mut cx) { b => b.shift_column(id, by) }
+        .ToggleUrgent(id) => change(mut m, mut cx) { b => b.with_task(id) { t => t.urgent = !t.urgent } }
+        .Remove(id) => change(mut m, mut cx) { b => b.tasks.retain { t => t.id != id } }
+    }
+}
+
+// ---- views --------------------------------------------------------------------------------
+
+/// Makes random changes at high speed, for as long as it is shown.
+fn chaos(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    let steps = cx.atom_int(0)
+    let state = cx.atom_int(CHAOS_SEED.to_i64())
+    let _ = cx.set_interval(16.0, .Chaos(steps, state))
+    cx.fragment(T_CHAOS)
+    cx.open("span")
+    cx.attr("id", "chaos-steps")
+    cx.bind_text(.ChaosSteps(steps))
+    cx.close()
+    cx.text(" random changes")
+    scui.end(mut m, mut cx)
+}
+
+/// How many steps are done, as a ring.
+fn ring(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8) {
+    cx.view(T_RING)
+    cx.open("svg")
+    cx.attr("class", "ring")
+    cx.attr("viewBox", "0 0 36 36")
+    cx.attr("role", "img")
+    cx.bind_attr("aria-label", .Card(column, .RingLabel))
+    cx.open("circle")
+    cx.attr("cx", "18")
+    cx.attr("cy", "18")
+    cx.attr("r", "15.9")
+    cx.close()
+    cx.open("circle")
+    cx.attr("class", "value")
+    cx.attr("cx", "18")
+    cx.attr("cy", "18")
+    cx.attr("r", "15.9")
+    cx.attr("pathLength", "100")
+    cx.bind_attr("stroke-dasharray", .Card(column, .RingDash))
+    cx.close()
+    cx.open("text")
+    cx.attr("x", "18")
+    cx.attr("y", "22")
+    cx.bind_text(.Card(column, .RingText))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn title(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8, id: u32) {
+    cx.view(T_TITLE)
+    cx.open("h3")
+    cx.attr("class", "title")
+    cx.attr("title", "Double-click to rename")
+    cx.on("dblclick", .Rename(id))
+    cx.bind_text(.Card(column, .Title))
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+/// The title as an input, which starts out holding it.
+fn rename(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8, id: u32) {
+    let row = cx.row()
+    let draft = cx.atom_text(m.visible[column].value[row].title)
+    cx.view(T_RENAME)
+    cx.open("input")
+    cx.attr("class", "title")
+    cx.mark(RENAME)
+    cx.on("blur", .Commit(id, draft))
+    cx.on("keydown", .RenameKey(id, draft))
+    scui.control(mut m, mut cx, "value", .Draft(draft), "input", .Draft(draft))
+    cx.close()
+    scui.end(mut m, mut cx)
+    cx.focus_and_select(RENAME)
+}
+
+fn tag(mut m: Model, mut cx: scui.Cx<Msg, Part>, name: str) {
+    cx.view(T_TAG)
+    cx.open("span")
+    cx.text("#")
+    cx.say(name)
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn step(mut m: Model, mut cx: scui.Cx<Msg, Part>, task: u32, id: u32) {
+    cx.view(T_STEP)
+    cx.open("li")
+    cx.bind_class("done", .StepDone(task, id))
+    cx.open("label")
+    cx.open("input")
+    cx.attr("type", "checkbox")
+    scui.control(mut m, mut cx, "checked", .StepDone(task, id), "input", .ToggleStep(task, id))
+    cx.close()
+    cx.bind_text(.StepText(task, id))
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn card(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8, index: u64) {
+    let id = m.visible[column].value[index].id
+    let new_step = cx.atom_text("")
+    cx.view(T_CARD)
+    cx.open("li")
+    cx.attr("class", "card")
+    cx.attr("draggable", "true")
+    cx.bind_class("dragged", .Dragged(id))
+    cx.bind_class("urgent", .Card(column, .Urgent))
+    cx.on("dragstart", .DragStart(id))
+    cx.on("dragend", .DragEnd)
+    cx.on("dragover", .AllowDrop)
+    cx.on("drop", .DropOnCard(id))
+    cx.open("div")
+    cx.attr("class", "top")
+    let _ = cx.hole()
+    ring(mut m, mut cx, column)
+    scui.slot(mut m, mut cx, .Title(column, id))
+    cx.close()
+    cx.open("p")
+    cx.attr("class", "tags")
+    scui.slot(mut m, mut cx, .Tags(column))
+    cx.close()
+    cx.open("ul")
+    cx.attr("class", "steps")
+    scui.slot(mut m, mut cx, .Steps(column, id))
+    cx.close()
+    cx.open("form")
+    cx.on("submit", .AddStep(id, new_step))
+    cx.open("input")
+    cx.attr("class", "add-step")
+    cx.attr("placeholder", "Add a step")
+    scui.control(mut m, mut cx, "value", .Draft(new_step), "input", .Draft(new_step))
+    cx.close()
+    cx.close()
+    cx.open("div")
+    cx.attr("class", "actions")
+    cx.open("button")
+    cx.attr("aria-label", "Move left")
+    cx.bind_attr("disabled", .Card(column, .First))
+    cx.on("click", .Shift(id, -1))
+    cx.text("←")
+    cx.close()
+    cx.open("button")
+    cx.attr("aria-label", "Move right")
+    cx.bind_attr("disabled", .Card(column, .Last))
+    cx.on("click", .Shift(id, 1))
+    cx.text("→")
+    cx.close()
+    cx.open("button")
+    cx.attr("class", "flag")
+    cx.bind_attr("aria-pressed", .Card(column, .Urgent))
+    cx.on("click", .ToggleUrgent(id))
+    cx.text("Urgent")
+    cx.close()
+    cx.open("button")
+    cx.attr("class", "remove")
+    cx.on("click", .Remove(id))
+    cx.text("Delete")
+    cx.close()
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn nothing(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+    cx.view(T_EMPTY)
+    cx.open("p")
+    cx.attr("class", "empty")
+    cx.text("Nothing here")
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+fn column(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u8) {
+    let draft = cx.atom_text("")
+    cx.view(T_COLUMN)
+    cx.open("section")
+    cx.attr("class", "column")
+    cx.on("dragover", .AllowDrop)
+    cx.on("drop", .DropOnColumn(index))
+    cx.open("h2")
+    cx.say(COLUMNS[index])
+    cx.text(" ")
+    cx.open("small")
+    cx.bind_text(.Count(index))
+    cx.close()
+    cx.close()
+    cx.open("ol")
+    scui.slot(mut m, mut cx, .Cards(index))
+    cx.close()
+    scui.slot(mut m, mut cx, .Empty(index))
+    cx.open("form")
+    cx.on("submit", .AddTask(index, draft))
+    cx.open("input")
+    cx.attr("class", "add-task")
+    cx.attr("placeholder", "Add a task")
+    scui.control(mut m, mut cx, "value", .Draft(draft), "input", .Draft(draft))
+    cx.close()
+    cx.close()
+    cx.close()
+    scui.end(mut m, mut cx)
+}
+
+// ---- what the views show ----------------------------------------------------------------
+
+fn field(mut m: Model, mut cx: scui.Cx<Msg, Part>, column: u8, row: u64, what: Field) {
+    match what {
+        .Urgent => cx.put_bool(m.visible[column].value[row].urgent)
+        .Title => cx.put(m.visible[column].value[row].title)
+        .First => cx.put_bool(m.visible[column].value[row].column == 0)
+        .Last => cx.put_bool(m.visible[column].value[row].column + 1 == COLUMNS.len())
+        .RingLabel => {
+            let made = progress(m.visible[column].value[row])
+            cx.put("${made.0} of ${made.1} done")
+        }
+        .RingDash => {
+            let made = progress(m.visible[column].value[row])
+            let text = ""
+            text.push_f64_ties_even(if made.1 == 0 { 0.0 } else { made.0.to_f64() / made.1.to_f64() * 100.0 }, 1)
+            text.push(" 100")
+            cx.put(text)
+        }
+        .RingText => {
+            let made = progress(m.visible[column].value[row])
+            cx.put("${made.0}/${made.1}")
+        }
+    }
+}
+
+impl scui.App<Msg, Part> for Model {
+    fn view(mut m: Model, mut cx: scui.Cx<Msg, Part>) {
+        cx.fragment(T_APP)
+        cx.open("header")
+        cx.open("h1")
+        cx.text("Board")
+        cx.close()
+        cx.open("input")
+        cx.attr("id", "search")
+        cx.attr("type", "search")
+        cx.attr("placeholder", "Filter by title or tag")
+        scui.control(mut m, mut cx, "value", .Query, "input", .Search)
+        cx.close()
+        cx.open("label")
+        cx.open("input")
+        cx.attr("id", "only-open")
+        cx.attr("type", "checkbox")
+        scui.control(mut m, mut cx, "checked", .OnlyOpen, "input", .SetOnlyOpen)
+        cx.close()
+        cx.text("Only unfinished")
+        cx.close()
+        cx.open("button")
+        cx.attr("id", "undo")
+        cx.bind_attr("disabled", .NoPast)
+        cx.on("click", .Undo)
+        cx.text("Undo")
+        cx.close()
+        cx.open("button")
+        cx.attr("id", "redo")
+        cx.bind_attr("disabled", .NoFuture)
+        cx.on("click", .Redo)
+        cx.text("Redo")
+        cx.close()
+        cx.open("button")
+        cx.attr("id", "chaos")
+        cx.bind_attr("aria-pressed", .Chaotic)
+        cx.on("click", .ToggleChaos)
+        cx.text("Chaos")
+        cx.close()
+        cx.open("span")
+        cx.attr("class", "status")
+        scui.slot(mut m, mut cx, .Status)
+        cx.close()
+        cx.close()
+        cx.open("div")
+        cx.attr("class", "bar")
+        cx.bind_attr("title", .BarTitle)
+        cx.open("div")
+        cx.bind_style("width", .BarWidth)
+        cx.close()
+        cx.close()
+        cx.open("main")
+        let _ = cx.hole()
+        for index in 0..COLUMNS.len() {
+            column(mut m, mut cx, index.to_u8())
+        }
+        cx.close()
+        scui.end(mut m, mut cx)
+    }
+
+    fn render(mut m: Model, mut cx: scui.Cx<Msg, Part>, part: Part) {
+        match part {
+            .Totals => {
+                m.board.track(mut cx)
+                let totals = m.board.value.totals()
+                m.totals.put(mut cx, totals)
+            }
+            .Visible(column) => {
+                m.board.track(mut cx)
+                m.query.track(mut cx)
+                let only_open = m.only_open.read(mut cx)
+                let tasks = visible(m.board.value, m.query.value, only_open, column.to_u64())
+                m.visible[column].put(mut cx, move tasks)
+            }
+            .Query => {
+                m.query.track(mut cx)
+                cx.put(m.query.value)
+            }
+            .OnlyOpen => {
+                let on = m.only_open.read(mut cx)
+                cx.put_bool(on)
+            }
+            .NoPast => {
+                m.past.track(mut cx)
+                cx.put_bool(m.past.value.is_empty())
+            }
+            .NoFuture => {
+                m.future.track(mut cx)
+                cx.put_bool(m.future.value.is_empty())
+            }
+            .Chaotic => {
+                let on = m.chaotic.read(mut cx)
+                cx.put_bool(on)
+            }
+            .Status => {
+                let on = m.chaotic.read(mut cx)
+                if cx.same_bool(on) { return }
+                if on { chaos(mut m, mut cx) }
+            }
+            .ChaosSteps(steps) => {
+                let done = steps.int(mut cx)
+                cx.put_i64(done)
+            }
+            .BarTitle => {
+                let id = m.totals.id
+                scui.watch(mut m, mut cx, id)
+                cx.put("${m.totals.value.0} of ${m.totals.value.1} steps done")
+            }
+            .BarWidth => {
+                let id = m.totals.id
+                scui.watch(mut m, mut cx, id)
+                let all = m.totals.value.1
+                cx.put("${if all == 0 { 0 } else { m.totals.value.0 * 100 / all }}%")
+            }
+            .Count(column) => {
+                let id = m.visible[column].id
+                scui.watch(mut m, mut cx, id)
+                cx.put_u64(m.visible[column].value.len())
+            }
+            // A card is a row: its parts find the task at `cx.row()` in what
+            // the column shows, and are asked for again when its stamp changes.
+            .Cards(column) => {
+                let id = m.visible[column].id
+                scui.watch(mut m, mut cx, id)
+                for task in m.visible[column].value {
+                    cx.key_stamped(task.id.to_u64(), task_stamp(task))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => card(mut m, mut cx, column, index) }
+            }
+            .Empty(column) => {
+                let id = m.visible[column].id
+                scui.watch(mut m, mut cx, id)
+                let empty = m.visible[column].value.is_empty()
+                if cx.same_bool(empty) { return }
+                if empty { nothing(mut m, mut cx) }
+            }
+            .Draft(draft) => {
+                let text = draft.text(mut cx)
+                cx.put(text)
+            }
+            .Card(column, what) => {
+                let row = cx.row()
+                field(mut m, mut cx, column, row, what)
+            }
+            .Dragged(id) => {
+                let dragged = m.dragged.read(mut cx)
+                cx.put_bool(dragged == id)
+            }
+            // The title, or while it is being edited an input.
+            .Title(column, id) => {
+                let editing = m.editing.read(mut cx) == id
+                if cx.same_bool(editing) { return }
+                if editing {
+                    rename(mut m, mut cx, column, id)
+                } else {
+                    title(mut m, mut cx, column, id)
+                }
+            }
+            // The lists inside a card are asked for again when its task has changed.
+            .Tags(column) => {
+                let row = cx.row()
+                let tags = m.visible[column].value[row].tags.clone()
+                for name in tags {
+                    cx.key(scui.mix_text(0, name))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => tag(mut m, mut cx, tags[index]) }
+            }
+            .Steps(column, id) => {
+                let row = cx.row()
+                let ids: Vec<u32> = []
+                for step in m.visible[column].value[row].steps {
+                    ids.push(step.id)
+                    cx.key_stamped(step.id.to_u64(), step_stamp(step))
+                }
+                scui.each(mut m, mut cx) { mut m, mut cx, index => step(mut m, mut cx, id, ids[index]) }
+            }
+            // A row inside a row: `cx.row()` is the step's own, and tells when it
+            // has changed. The ids say which step of which task that is.
+            .StepDone(task, id) => {
+                let _ = cx.row()
+                let done = if find_step(m.board.value, task, id) is .Some(at) {
+                    m.board.value.tasks[at.0].steps[at.1].done
+                } else {
+                    false
+                }
+                cx.put_bool(done)
+            }
+            .StepText(task, id) => {
+                let _ = cx.row()
+                if find_step(m.board.value, task, id) is .Some(at) {
+                    cx.put(m.board.value.tasks[at.0].steps[at.1].text)
+                }
+            }
+        }
+    }
+}

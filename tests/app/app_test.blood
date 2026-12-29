@@ -1,0 +1,239 @@
+namespace testapp
+
+fn occurrences(text: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let k: u64 = 0
+        while k < needle.len() && text[at + k] == needle[k] {
+            k += 1
+        }
+        if k == needle.len() {
+            n += 1
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    n
+}
+
+/// What is between `open` and the next `close`, the first time.
+fn between(text: str, open: str, close: str) -> str {
+    let start = (text.find(open) ?? 0) + open.len()
+    let rest = text[start..text.len()].clone()
+    let end = rest.find(close) ?? 0
+    rest[0..end].clone()
+}
+
+test "the element lists are complete" {
+    assert VOID.len() + WITH_CONTENT.len() == COUNT
+}
+
+test "rotating moves the first items to the end" {
+    let items = counting(6)
+    rotate_left(mut items, 2)
+    assert items == [2, 3, 4, 5, 0, 1]
+    items.truncate(2)
+    rotate_left(mut items, 2)
+    assert items == [2, 3]
+}
+
+test "the page starts with the controls showing their state" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<section><input id=\"digits\" .value=\"1\"></input><output id=\"digits-out\">1</output><input id=\"locked\" type=\"checkbox\" .checked=true></input><select id=\"choice\" .value=\"b\"><option value=\"a\">A</option>")
+        assert page.contains("<textarea id=\"text\" .value=\"line 1\nline 2\"></textarea><output id=\"text-out\">line 1\nline 2</output>")
+        assert page.contains("<output id=\"focus-out\">0/0</output>")
+        assert page.contains("<p id=\"string\" title=\"\u{feff}starts with a BOM\">\u{feff}starts with a BOM</p><p id=\"after-string\">after</p><p hidden=\"\" id=\"long\"></p>")
+        assert page.contains("<dl id=\"list\"><dt>0</dt><dd>even</dd><dt>1</dt><dt>2</dt><dd>even</dd><dt>3</dt><dt>4</dt><dd>even</dd><dt>5</dt></dl>")
+        assert page.contains("<output id=\"ticks\">0</output><output id=\"late\">no</output>")
+        assert page.contains("<p class=\"odd\" id=\"one-class\">one class</p><svg><g class=\"odd\" id=\"one-class-svg\"></g></svg>")
+        assert page.contains("<p class=\"one two odd\" id=\"styled\" style=\"color:red;margin:1px 2px\" --gap:1px width:1PX>styled</p>")
+        assert page.contains("<section data-count=\"139\" id=\"elements\"><button id=\"bump\">bump</button><div><area data-tag=\"area\" title=\"0\"></area></div>")
+    }
+}
+
+test "controlled inputs take the edits their handlers accept" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+
+        cx.event.value = "12"
+        scui.fire(mut m, mut cx, "digits", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.basic.digits.value == "12"
+        cx.event.value = "12x"
+        scui.fire(mut m, mut cx, "digits", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.basic.digits.value == "12"
+        assert scui.html(cx).contains("<input id=\"digits\" .value=\"12\"></input><output id=\"digits-out\">12</output>")
+        scui.fire(mut m, mut cx, "set-digits", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<input id=\"digits\" .value=\"42\"></input><output id=\"digits-out\">42</output>")
+
+        // Nothing listens to the checkbox, so it stays as it is.
+        scui.fire(mut m, mut cx, "locked", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert m.basic.locked.value
+
+        cx.event.value = "c"
+        scui.fire(mut m, mut cx, "choice", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"choice-out\">c</output>")
+        cx.event.value = "päivää\n🎉"
+        scui.fire(mut m, mut cx, "text", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"text-out\">päivää\n🎉</output>")
+        cx.event.value = "abc"
+        scui.fire(mut m, mut cx, "committed", "change") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<input id=\"committed\" .value=\"ABC\"></input>")
+    }
+}
+
+test "the field comes and goes, and takes its handlers along" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert !scui.html(cx).contains("id=\"field\"")
+
+        scui.fire(mut m, mut cx, "open", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<button id=\"open\">open</button><input id=\"field\" .value=\"select me\"></input><output id=\"focus-out\">0/0</output>")
+        scui.fire(mut m, mut cx, "field", "focus") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"focus-out\">1/0</output>")
+        let blur = cx.mirror.handlers("field", "blur")
+        assert blur.len() == 1
+
+        cx.event.key = "a"
+        scui.fire(mut m, mut cx, "field", "keydown") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("id=\"field\"")
+        cx.event.key = "Escape"
+        scui.fire(mut m, mut cx, "field", "keydown") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert !scui.html(cx).contains("id=\"field\"")
+
+        // The browser reports the blur that the removal caused only now.
+        cx.begin_batch()
+        scui.run_handlers(mut m, mut cx, blur) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.finish(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"focus-out\">1/0</output>")
+
+        // Nothing of the field is left behind.
+        let nodes = scui.mirror_nodes(cx)
+        let live = cx.live_counts()
+        scui.fire(mut m, mut cx, "open", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("id=\"field\"")
+        scui.fire(mut m, mut cx, "field", "keydown") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert !scui.html(cx).contains("id=\"field\"")
+        assert scui.mirror_nodes(cx) == nodes
+        assert cx.live_counts().0 == live.0 && cx.live_counts().1 == live.1
+    }
+}
+
+test "strings arrive whole" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        for _ in 0..2 {
+            for i in 0..4 {
+                let page = scui.html(cx)
+                let sample = SAMPLES[i]
+                assert page.contains("<p id=\"string\" title=\"${sample}\">${sample}</p><p id=\"after-string\">after</p>")
+                assert m.basic.long.value.len() == i * 20_000 * 7
+                assert between(page, "id=\"long\">", "</p>").len() == i * 20_000 * 7
+                scui.fire(mut m, mut cx, "next-string", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+            }
+        }
+    }
+}
+
+test "fragments move as a unit" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.fire(mut m, mut cx, "reverse", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert between(scui.html(cx), "<dl id=\"list\">", "</dl>") == "<dt>5</dt><dt>4</dt><dd>even</dd><dt>3</dt><dt>2</dt><dd>even</dd><dt>1</dt><dt>0</dt><dd>even</dd>"
+        scui.fire(mut m, mut cx, "rotate", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert between(scui.html(cx), "<dl id=\"list\">", "</dl>") == "<dt>3</dt><dt>2</dt><dd>even</dd><dt>1</dt><dt>0</dt><dd>even</dd><dt>5</dt><dt>4</dt><dd>even</dd>"
+        scui.fire(mut m, mut cx, "shrink", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert between(scui.html(cx), "<dl id=\"list\">", "</dl>") == "<dt>3</dt><dt>2</dt><dd>even</dd>"
+        scui.fire(mut m, mut cx, "grow", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert between(scui.html(cx), "<dl id=\"list\">", "</dl>") == "<dt>0</dt><dd>even</dd><dt>1</dt><dt>2</dt><dd>even</dd><dt>3</dt><dt>4</dt><dd>even</dd><dt>5</dt><dt>6</dt><dd>even</dd><dt>7</dt><dt>8</dt><dd>even</dd>"
+    }
+}
+
+test "events reach the handlers on their path, until one stops them" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.fire(mut m, mut cx, "hover", "mouseenter") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.fire(mut m, mut cx, "link", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert cx.event.result == scui.DISPATCH_PREVENT_DEFAULT
+        scui.fire(mut m, mut cx, "stop", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert cx.event.result == scui.DISPATCH_STOP_PROPAGATION
+        cx.event.key = "a"
+        scui.fire(mut m, mut cx, "keys", "keydown") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        cx.event.key = "b"
+        cx.event.flags = scui.EVENT_CTRL
+        scui.fire(mut m, mut cx, "keys", "keydown") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"log\">enter link section stop a ctrl+b </output>")
+        scui.fire(mut m, mut cx, "clear-log", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"log\"></output>")
+    }
+}
+
+test "the interval lives as long as what it belongs to" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let idle = cx.live_counts().0
+        scui.fire(mut m, mut cx, "start-timer", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<button id=\"stop-timer\">stop</button>running<output id=\"ticks\">0</output><output id=\"late\">no</output>")
+        // The interval, the timeout and the view.
+        assert cx.live_counts().0 == idle + 3
+        scui.send(mut m, mut cx, .Basic(.Tick)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.send(mut m, mut cx, .Basic(.Late)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("running<output id=\"ticks\">1</output><output id=\"late\">yes</output>")
+        scui.fire(mut m, mut cx, "stop-timer", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<button id=\"stop-timer\">stop</button><output id=\"ticks\">1</output>")
+        // Only the timeout is left: no browser has fired it.
+        assert cx.live_counts().0 == idle + 1
+    }
+}
+
+test "classes and styles follow the state" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.fire(mut m, mut cx, "style", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<p class=\"\" id=\"one-class\">one class</p><svg><g class=\"\" id=\"one-class-svg\"></g></svg>")
+        assert page.contains("<p class=\"one two\" id=\"styled\" style=\"color:red;margin:1px 2px\" --gap:2px background-color:#FF0000 width:2PX>styled</p>")
+        scui.fire(mut m, mut cx, "style", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.contains("<p class=\"odd\" id=\"one-class\">one class</p><svg><g class=\"odd\" id=\"one-class-svg\"></g></svg>")
+        assert page.contains("<p class=\"one two odd\" id=\"styled\" style=\"color:red;margin:1px 2px\" --gap:3px width:3PX>styled</p>")
+    }
+}
+
+test "every element shows the number" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        for _ in 0..3 {
+            scui.fire(mut m, mut cx, "bump", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        }
+        let page = scui.html(cx)
+        assert occurrences(page, " data-tag=\"") == COUNT + 1
+        assert occurrences(page, " title=\"3\"") == COUNT + 2
+        assert occurrences(page, ">/* 3 */</") == WITH_CONTENT.len() + 2
+        assert page.contains("<div><wbr data-tag=\"wbr\" title=\"3\"></wbr></div><div><a data-tag=\"a\" title=\"3\">/* 3 */</a></div>")
+        assert page.contains("<div><xmp data-tag=\"xmp\" title=\"3\">/* 3 */</xmp></div><my-element data-tag=\"my-element\" title=\"3\">/* 3 */</my-element><svg viewBox=\"0 0 10 10\" width=\"20\">")
+        assert page.contains("<g transform=\"rotate(3)\"><circle cx=\"5\" cy=\"5\" fill=\"url(#grad)\" r=\"3\"></circle></g><title>in svg</title><a href=\"#x\"><text>/* 3 */</text></a>")
+        assert page.ends_with("<foreignObject height=\"5\" width=\"5\"><p title=\"3\">html again</p></foreignObject></svg><math><mfrac><mi>3</mi><mn>2</mn></mfrac></math></section>")
+    }
+}

@@ -1,6 +1,6 @@
 // The browser half of super-crunch-ui: applies batches of DOM ops and forwards events.
-// The protocol is described in PROTOCOL.md; crates/super-crunch-ui/src/proto.rs holds
-// the other copy of these numbers.
+// The protocol is described in PROTOCOL.md; pkg/scui/proto.blood holds the other
+// copy of these numbers.
 
 import { createBridge } from './bridge.js';
 

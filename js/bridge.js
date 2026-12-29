@@ -1,5 +1,5 @@
 // Lets wasm use any JS object: properties, methods, constructors, callbacks.
-// Values travel in the format of `proto::value` in crates/super-crunch-ui/src/proto.rs.
+// Values travel in the format of the `VALUE_` constants in pkg/scui/proto.blood.
 
 const TYPED_ARRAYS = [Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array, Float64Array];
 

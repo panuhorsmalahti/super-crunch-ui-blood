@@ -1,7 +1,7 @@
 # Protocol
 
 The interface between a wasm module and `js/index.js`, version 2. Any language can
-implement it. The constants are in `crates/super-crunch-ui/src/proto.rs`. All numbers are
+implement it. The constants are in `pkg/scui/proto.blood`. All numbers are
 little-endian, and all words are `u32` at aligned addresses.
 
 ## Exports

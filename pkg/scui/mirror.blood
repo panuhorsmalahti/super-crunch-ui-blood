@@ -1,0 +1,696 @@
+// The DOM as wasm believes it to be.
+//
+// The mirror interprets the same op stream as the JS runtime, independently of
+// it. In a development build JS then compares the two node by node, which
+// catches runtime bugs, outside interference, and places where a browser does
+// not do what the ops literally say. Prerendering and the tests read it too.
+namespace scui
+
+const M_FRAGMENT: u8 = 0
+const M_TEXT: u8 = 1
+const M_ELEMENT: u8 = 2
+
+pub struct Pair {
+    pub name: str
+    pub value: str
+}
+
+pub struct MFlag {
+    pub name: str
+    pub on: bool
+}
+
+pub struct MListener {
+    pub name: str
+    pub handler: u32
+}
+
+pub struct MNode {
+    pub kind: u8 = 0
+    pub ns: u32 = 0
+    /// The text of a text node, the tag of an element.
+    pub text: str = ""
+    pub attrs: Vec<Pair> = []
+    /// The framework id, if the node is bound.
+    pub id: u32 = NIL
+    pub parent: u32 = NIL
+    pub children: Vec<u32> = []
+    pub strings: Vec<Pair> = []
+    pub bools: Vec<MFlag> = []
+    pub styles: Vec<Pair> = []
+    pub listeners: Vec<MListener> = []
+    pub opaque: bool = false
+    /// On the free list.
+    pub unused: bool = false
+}
+
+pub struct MTemplate {
+    pub root: u32 = NIL
+    pub bound: Vec<u32> = []
+}
+
+pub struct Mirror {
+    pub nodes: Vec<MNode> = []
+    pub free: Vec<u32> = []
+    pub by_id: Vec<u32> = []
+    pub names: Vec<str> = []
+    pub templates: Vec<MTemplate> = []
+    /// The reader: where the next word and the next string are.
+    pub at: u64 = 0
+    pub text_at: u64 = 0
+    /// The serialized tree, kept where JS can read it.
+    pub words: Vec<u32> = []
+    pub heap: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// The maps of a node are small and read in order, so they are sorted lists.
+
+fn pairs_set(mut list: Vec<Pair>, name: str, move value: str) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].name == name {
+            list[i].value = value
+            return
+        }
+        if list[i].name > name { break }
+        i += 1
+    }
+    list.insert(i, Pair { name: name.clone(), value }) ?? ()
+}
+
+fn pairs_remove(mut list: Vec<Pair>, name: str) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            let _ = list.remove(i) ?? Pair { name: "", value: "" }
+            return
+        }
+    }
+}
+
+fn pairs_get(list: Vec<Pair>, name: str) -> str {
+    for pair in list {
+        if pair.name == name { return pair.value.clone() }
+    }
+    ""
+}
+
+fn Mirror.word(mut m: Mirror, ops: [u32]) -> u32 {
+    m.at += 1
+    ops[m.at - 1]
+}
+
+/// The next string: as many UTF-16 units of the heap as the next word says.
+fn Mirror.text(mut m: Mirror, ops: [u32], strings: [u8]) -> str {
+    let units = m.word(ops)
+    let seen: u32 = 0
+    let start = m.text_at
+    let end = start
+    while end < strings.len() {
+        let b = strings[end]
+        if (b & 0xC0) != 0x80 {
+            if seen >= units { break }
+            seen += if b >= 0xF0 { 2 } else { 1 }
+        }
+        end += 1
+    }
+    m.text_at = end
+    std.text.from_utf8_lossy(strings[start..end])
+}
+
+/// Step over one queued value.
+fn Mirror.skip_value(mut m: Mirror, ops: [u32], strings: [u8]) {
+    let tag = m.word(ops)
+    match tag {
+        VALUE_INT | VALUE_OBJECT | VALUE_CALLBACK | VALUE_NODE => m.at += 1
+        VALUE_NUMBER | VALUE_BIGINT | VALUE_STATIC => m.at += 2
+        VALUE_STRING => {
+            let _ = m.text(ops, strings)
+        }
+        VALUE_TYPED => {
+            m.at += 1
+            let bytes = m.word(ops).to_u64()
+            m.at += (bytes + 3) / 4
+        }
+        // Their elements follow as values of their own.
+        VALUE_ARRAY | VALUE_RECORD => m.at += 1
+        _ => {}
+    }
+}
+
+fn Mirror.add(mut m: Mirror, move node: MNode) -> u32 {
+    if m.free.try_pop() is .Some(id) {
+        m.nodes[id] = node
+        return id
+    }
+    m.nodes.push(node)
+    m.nodes.len().to_u32() - 1
+}
+
+fn Mirror.bind(mut m: Mirror, id: u32, node: u32) {
+    while m.by_id.len() <= id {
+        m.by_id.push(NIL)
+    }
+    // The node id is already in use.
+    assert m.by_id[id] == NIL
+    m.by_id[id] = node
+    m.nodes[node].id = id
+}
+
+fn Mirror.get(m: Mirror, id: u32) -> u32 {
+    // An op refers to an unknown node.
+    assert id < m.by_id.len() && m.by_id[id] != NIL
+    m.by_id[id]
+}
+
+/// Where `node` is among its parent's children.
+fn Mirror.position(m: Mirror, node: u32) -> u64 {
+    let parent = m.nodes[node].parent
+    assert parent != NIL
+    // From both ends: lists are mostly changed at their start or their end.
+    let count = m.nodes[parent].children.len()
+    let i: u64 = 0
+    while i < count {
+        if m.nodes[parent].children[i] == node { return i }
+        if m.nodes[parent].children[count - 1 - i] == node { return count - 1 - i }
+        i += 1
+    }
+    // A broken parent link.
+    assert false
+    0
+}
+
+fn Mirror.unlink(mut m: Mirror, node: u32) {
+    let parent = m.nodes[node].parent
+    if parent != NIL {
+        let at = m.position(node)
+        let _ = m.nodes[parent].children.remove(at) ?? 0
+        m.nodes[node].parent = NIL
+    }
+}
+
+fn Mirror.insert(mut m: Mirror, node: u32, before: u32) {
+    let moved: Vec<u32> = if m.nodes[node].kind == M_FRAGMENT {
+        std.mem.take(mut m.nodes[node].children)
+    } else {
+        m.unlink(node)
+        [node]
+    }
+    let parent = m.nodes[before].parent
+    let at = m.position(before)
+    for k in 0..moved.len() {
+        let child = moved[k]
+        m.nodes[child].parent = parent
+        m.nodes[parent].children.insert(at + k, child) ?? ()
+    }
+}
+
+fn Mirror.range(m: Mirror, first: u32, last: u32) -> Vec<u32> {
+    let a = m.get(first)
+    let b = m.get(last)
+    let parent = m.nodes[a].parent
+    let from = m.position(a)
+    let to = m.position(b)
+    assert parent == m.nodes[b].parent && from <= to
+    let out: Vec<u32> = []
+    for i in from..to + 1 {
+        out.push(m.nodes[parent].children[i])
+    }
+    out
+}
+
+/// Copy a template's tree. `map` gets (original, copy) for each node.
+fn Mirror.duplicate(mut m: Mirror, node: u32, parent: u32, mut map: Vec<u32>) -> u32 {
+    let new = m.nodes[node].clone()
+    let children = std.mem.take(mut new.children)
+    new.parent = parent
+    new.id = NIL
+    let id = m.add(move new)
+    map.push(node)
+    map.push(id)
+    for child in children {
+        let copy = m.duplicate(child, id, mut map)
+        m.nodes[id].children.push(copy)
+    }
+    id
+}
+
+/// Drop a detached tree, unless some node in it is still referred to.
+fn Mirror.collect(mut m: Mirror, node: u32) {
+    let top = node
+    while m.nodes[top].parent != NIL {
+        top = m.nodes[top].parent
+    }
+    let all: Vec<u32> = [top]
+    let i: u64 = 0
+    while i < all.len() {
+        let n = all[i]
+        if m.nodes[n].id != NIL { return }
+        for k in 0..m.nodes[n].children.len() {
+            all.push(m.nodes[n].children[k])
+        }
+        i += 1
+    }
+    for id in all {
+        m.nodes[id] = MNode { unused: true }
+        m.free.push(id)
+    }
+}
+
+fn Mirror.define(mut m: Mirror, ops: [u32], strings: [u8]) -> MTemplate {
+    let words = m.word(ops).to_u64()
+    let end = m.at + words
+    let stack: Vec<u32> = []
+    let template = MTemplate {}
+    let pending_hole = false
+    while m.at < end {
+        let word = m.word(ops)
+        let node = MNode {}
+        match word {
+            TMPL_OPEN => {
+                node.kind = M_ELEMENT
+                node.ns = m.word(ops)
+                node.text = m.text(ops, strings)
+            }
+            TMPL_ATTR => {
+                let name = m.text(ops, strings)
+                let value = m.text(ops, strings)
+                let top = stack[stack.len() - 1]
+                pairs_set(mut m.nodes[top].attrs, name, move value)
+                continue
+            }
+            TMPL_BIND => {
+                template.bound.push(stack[stack.len() - 1])
+                continue
+            }
+            TMPL_CLOSE => {
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+            TMPL_TEXT => {
+                node.kind = M_TEXT
+                node.text = m.text(ops, strings)
+            }
+            TMPL_HOLE => {
+                node.kind = M_TEXT
+                pending_hole = true
+            }
+            TMPL_FRAGMENT => node.kind = M_FRAGMENT
+            // An unknown template word.
+            _ => assert false
+        }
+        let open = node.kind != M_TEXT
+        let parent = if stack.is_empty() { NIL } else { stack[stack.len() - 1] }
+        node.parent = parent
+        let id = m.add(move node)
+        if pending_hole {
+            template.bound.push(id)
+            pending_hole = false
+        }
+        if parent != NIL { m.nodes[parent].children.push(id) }
+        if template.root == NIL { template.root = id }
+        if open { stack.push(id) }
+    }
+    template
+}
+
+fn Mirror.name(m: Mirror, id: u32) -> str {
+    m.names[id].clone()
+}
+
+/// The attributes of an element, by framework id.
+fn Mirror.element(m: Mirror, id: u32) -> u32 {
+    let node = m.get(id)
+    assert m.nodes[node].kind == M_ELEMENT
+    node
+}
+
+pub fn Mirror.apply(mut m: Mirror, ops: [u32], strings: [u8]) {
+    if m.nodes.is_empty() {
+        let root = m.add(MNode { kind: M_ELEMENT })
+        let anchor = m.add(MNode { kind: M_TEXT, parent: root })
+        m.nodes[root].children.push(anchor)
+        m.bind(ROOT, root)
+        m.bind(ROOT_ANCHOR, anchor)
+    }
+    m.at = 0
+    m.text_at = 0
+    while m.at < ops.len() {
+        let op = m.word(ops)
+        match op {
+            OP_DEF_NAME => {
+                let id = m.word(ops)
+                while m.names.len() <= id {
+                    m.names.push("")
+                }
+                m.names[id] = m.text(ops, strings)
+            }
+            OP_DEF_TEMPLATE => {
+                let id = m.word(ops)
+                let template = m.define(ops, strings)
+                while m.templates.len() <= id {
+                    m.templates.push(MTemplate {})
+                }
+                m.templates[id] = template
+            }
+            OP_CLONE => {
+                let t = m.word(ops)
+                let base = m.word(ops)
+                // An unknown template.
+                assert t < m.templates.len() && m.templates[t].root != NIL
+                let root = m.templates[t].root
+                let bound = m.templates[t].bound.clone()
+                let map: Vec<u32> = []
+                let _ = m.duplicate(root, NIL, mut map)
+                for i in 0..bound.len() {
+                    let k: u64 = 0
+                    while map[k] != bound[i] {
+                        k += 2
+                    }
+                    m.bind(base + i.to_u32(), map[k + 1])
+                }
+            }
+            OP_SET_TEXT => {
+                let id = m.word(ops)
+                let text = m.text(ops, strings)
+                let node = m.get(id)
+                assert m.nodes[node].kind == M_TEXT
+                m.nodes[node].text = text
+            }
+            OP_SET_ATTR => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let value = m.text(ops, strings)
+                let node = m.element(id)
+                pairs_set(mut m.nodes[node].attrs, name, move value)
+            }
+            OP_DEL_ATTR => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let node = m.element(id)
+                pairs_remove(mut m.nodes[node].attrs, name)
+            }
+            OP_SET_PROP_STR => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let value = m.text(ops, strings)
+                let node = m.get(id)
+                pairs_set(mut m.nodes[node].strings, name, move value)
+            }
+            OP_SET_PROP_BOOL => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let on = m.word(ops) != 0
+                let node = m.get(id)
+                let i: u64 = 0
+                let found = false
+                while i < m.nodes[node].bools.len() {
+                    if m.nodes[node].bools[i].name == name {
+                        m.nodes[node].bools[i].on = on
+                        found = true
+                        break
+                    }
+                    if m.nodes[node].bools[i].name > name { break }
+                    i += 1
+                }
+                if !found { m.nodes[node].bools.insert(i, MFlag { name, on }) ?? () }
+            }
+            OP_TOGGLE_CLASS => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let on = m.word(ops) != 0
+                let node = m.element(id)
+                // What DOMTokenList does: normalize, and never create an
+                // empty attribute.
+                let current = pairs_get(m.nodes[node].attrs, "class")
+                let classes: Vec<str> = []
+                let had = false
+                for class in current.split_whitespace() {
+                    let seen = false
+                    for other in classes {
+                        if other == class { seen = true }
+                    }
+                    if !seen {
+                        if class == name { had = true }
+                        classes.push(class.clone())
+                    }
+                }
+                if had != on {
+                    let value = ""
+                    for class in classes {
+                        if !on && class == name { continue }
+                        if !value.is_empty() { value.push(" ") }
+                        value.push(class)
+                    }
+                    if on {
+                        if !value.is_empty() { value.push(" ") }
+                        value.push(name)
+                    }
+                    pairs_set(mut m.nodes[node].attrs, "class", move value)
+                }
+            }
+            OP_SET_STYLE => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let value = m.text(ops, strings)
+                let node = m.get(id)
+                if value.is_empty() {
+                    pairs_remove(mut m.nodes[node].styles, name)
+                } else {
+                    pairs_set(mut m.nodes[node].styles, name, move value)
+                }
+            }
+            OP_LISTEN => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let handler = m.word(ops)
+                let node = m.get(id)
+                let i: u64 = 0
+                let found = false
+                while i < m.nodes[node].listeners.len() {
+                    if m.nodes[node].listeners[i].name == name {
+                        m.nodes[node].listeners[i].handler = handler
+                        found = true
+                        break
+                    }
+                    if m.nodes[node].listeners[i].name > name { break }
+                    i += 1
+                }
+                if !found { m.nodes[node].listeners.insert(i, MListener { name, handler }) ?? () }
+            }
+            OP_INSERT => {
+                let node = m.get(m.word(ops))
+                let before = m.get(m.word(ops))
+                m.insert(node, before)
+            }
+            OP_REMOVE => {
+                let node = m.get(m.word(ops))
+                m.unlink(node)
+                m.collect(node)
+            }
+            OP_MOVE_RANGE => {
+                let first = m.word(ops)
+                let last = m.word(ops)
+                let nodes = m.range(first, last)
+                let before = m.get(m.word(ops))
+                for node in nodes {
+                    m.insert(node, before)
+                }
+            }
+            OP_REMOVE_RANGE => {
+                let first = m.word(ops)
+                let last = m.word(ops)
+                let nodes = m.range(first, last)
+                for node in nodes {
+                    m.unlink(node)
+                    m.collect(node)
+                }
+            }
+            OP_CLEAR => {
+                let anchor = m.get(m.word(ops))
+                let parent = m.nodes[anchor].parent
+                let gone = std.mem.take(mut m.nodes[parent].children)
+                m.nodes[parent].children.push(anchor)
+                for node in gone {
+                    if node != anchor {
+                        m.nodes[node].parent = NIL
+                        m.collect(node)
+                    }
+                }
+            }
+            OP_FOCUS => {
+                let id = m.word(ops)
+                let _ = m.word(ops)
+                let _ = m.get(id)
+            }
+            OP_FREE => {
+                let base = m.word(ops)
+                let count = m.word(ops)
+                let nodes: Vec<u32> = []
+                for k in 0..count {
+                    nodes.push(m.get(base + k))
+                }
+                for k in 0..count {
+                    m.by_id[base + k] = NIL
+                    m.nodes[nodes[k]].id = NIL
+                }
+                for node in nodes {
+                    if !m.nodes[node].unused { m.collect(node) }
+                }
+            }
+            OP_INVOKE => {
+                // Calls into JS leave the DOM alone, but use the string heap.
+                m.at += 4
+                let end = m.word(ops).to_u64() + m.at
+                while m.at < end {
+                    m.skip_value(ops, strings)
+                }
+            }
+            OP_RELEASE => m.at += 2
+            OP_ONLY_CLASS => {
+                let id = m.word(ops)
+                let name = m.name(m.word(ops))
+                let on = m.word(ops) != 0
+                let node = m.element(id)
+                pairs_set(mut m.nodes[node].attrs, "class", if on { name } else { "" })
+            }
+            OP_OPAQUE => {
+                let node = m.get(m.word(ops))
+                m.nodes[node].opaque = true
+            }
+            // An unknown op.
+            _ => assert false
+        }
+    }
+    // The string heap was not fully consumed.
+    assert m.text_at == strings.len()
+}
+
+fn Mirror.emit_text(mut m: Mirror, s: str) {
+    m.words.push(utf16_len(s))
+    m.heap.push_str(s)
+}
+
+fn Mirror.emit_pairs(mut m: Mirror, id: u32, which: u8) {
+    let count = if which == 0 { m.nodes[id].attrs.len() } else if which == 1 { m.nodes[id].strings.len() } else { m.nodes[id].styles.len() }
+    m.words.push(count.to_u32())
+    for i in 0..count {
+        let name = if which == 0 { m.nodes[id].attrs[i].name.clone() } else if which == 1 { m.nodes[id].strings[i].name.clone() } else { m.nodes[id].styles[i].name.clone() }
+        let value = if which == 0 { m.nodes[id].attrs[i].value.clone() } else if which == 1 { m.nodes[id].strings[i].value.clone() } else { m.nodes[id].styles[i].value.clone() }
+        m.emit_text(name)
+        m.emit_text(value)
+    }
+}
+
+fn Mirror.visit(mut m: Mirror, id: u32) {
+    m.words.push(m.nodes[id].id)
+    if m.nodes[id].kind == M_TEXT {
+        m.words.push(3)
+        let text = m.nodes[id].text.clone()
+        m.emit_text(text)
+        return
+    }
+    // Fragments are never attached.
+    assert m.nodes[id].kind == M_ELEMENT
+    m.words.push(1)
+    m.words.push(m.nodes[id].ns)
+    let tag = m.nodes[id].text.clone()
+    m.emit_text(tag)
+    m.emit_pairs(id, 0)
+    m.emit_pairs(id, 1)
+    m.emit_pairs(id, 2)
+    m.words.push(m.nodes[id].bools.len().to_u32())
+    for i in 0..m.nodes[id].bools.len() {
+        let name = m.nodes[id].bools[i].name.clone()
+        m.emit_text(name)
+        m.words.push(if m.nodes[id].bools[i].on { 1 } else { 0 })
+    }
+    m.words.push(m.nodes[id].listeners.len().to_u32())
+    for i in 0..m.nodes[id].listeners.len() {
+        let name = m.nodes[id].listeners[i].name.clone()
+        m.emit_text(name)
+        m.words.push(m.nodes[id].listeners[i].handler)
+    }
+    m.words.push(if m.nodes[id].opaque { 1 } else { 0 })
+    m.words.push(m.nodes[id].children.len().to_u32())
+    for i in 0..m.nodes[id].children.len() {
+        let child = m.nodes[id].children[i]
+        m.visit(child)
+    }
+}
+
+/// The tree in the format `js/verify.js` reads: words and a string heap, in
+/// document order. They end up in `words` and `heap`.
+pub fn Mirror.serialize(mut m: Mirror) {
+    m.words.clear()
+    m.heap.clear()
+    if !m.nodes.is_empty() {
+        let root = m.get(ROOT)
+        m.visit(root)
+    }
+}
+
+fn Mirror.html_of(m: Mirror, id: u32, mut out: str) {
+    let node = m.nodes[id]
+    if node.kind == M_TEXT {
+        out.push(node.text)
+        return
+    }
+    if node.kind == M_FRAGMENT { return }
+    out.push("<${node.text}")
+    for pair in node.attrs {
+        out.push(" ${pair.name}=\"${pair.value}\"")
+    }
+    for pair in node.strings {
+        out.push(" .${pair.name}=\"${pair.value}\"")
+    }
+    for flag in node.bools {
+        out.push(" .${flag.name}=${flag.on}")
+    }
+    for pair in node.styles {
+        out.push(" ${pair.name}:${pair.value}")
+    }
+    out.push(">")
+    for child in node.children {
+        m.html_of(child, mut out)
+    }
+    out.push("</${node.text}>")
+}
+
+/// The contents of the root as HTML-like text. Empty text nodes are skipped.
+pub fn Mirror.html(m: Mirror) -> str {
+    let out = ""
+    if !m.nodes.is_empty() {
+        let root = m.get(ROOT)
+        for child in m.nodes[root].children {
+            m.html_of(child, mut out)
+        }
+    }
+    out
+}
+
+/// The handlers an event would reach, for the first element with this `id`
+/// attribute, innermost first.
+pub fn Mirror.handlers(m: Mirror, element: str, event: str) -> Vec<u32> {
+    let found = NIL
+    for n in m.by_id {
+        if n != NIL && m.nodes[n].kind == M_ELEMENT && pairs_get(m.nodes[n].attrs, "id") == element {
+            found = n
+            break
+        }
+    }
+    // No bound element with this id.
+    assert found != NIL
+    let out: Vec<u32> = []
+    let node = found
+    while node != NIL {
+        for listener in m.nodes[node].listeners {
+            if listener.name == event { out.push(listener.handler) }
+        }
+        node = m.nodes[node].parent
+    }
+    out
+}
+
+pub fn Mirror.node_count(m: Mirror) -> u64 {
+    m.nodes.len() - m.free.len()
+}

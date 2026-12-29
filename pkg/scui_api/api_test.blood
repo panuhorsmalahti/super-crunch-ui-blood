@@ -1,0 +1,159 @@
+// Written by hand: a few very different bindings, called where there is no
+// browser. Calls to JS fail with "Unavailable"; the rest is plain Blood.
+namespace scui.api
+
+fn here() -> scui.js.Object {
+    scui.js.global()
+}
+
+/// The example at the top of support.blood.
+fn play_tone<M, P>(mut cx: scui.Cx<M, P>) needs { scui.Sys } fails { scui.js.Error } {
+    let context = scui.api.AudioContext.new(mut cx, .None)?
+    let audio = context.as_base_audio_context()
+    let tone = audio.create_oscillator(mut cx)?
+    tone.frequency(mut cx)?.set_value(mut cx, 440.0)?
+    let speakers = audio.destination(mut cx)?
+    tone.as_audio_node().connect(mut cx, speakers.as_audio_node(), .None, .None)?
+    tone.as_audio_scheduled_source_node().start(mut cx, .None)?
+}
+
+test "calls fail where there is no browser" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<u32, u32> = scui.Cx.new()
+        // A method, with numbers.
+        let context = CanvasRenderingContext2D { object: here() }
+        let drawn = try {
+            context.fill_rect(mut cx, 0.0, 0.0, 640.0, 400.0)?
+            "drawn"
+        } catch {
+            e => e.name.clone()
+        }
+        assert drawn == "Unavailable"
+        // An attribute, read and written.
+        let style = try {
+            context.set_line_width(mut cx, 2.0)?
+            context.global_composite_operation(mut cx)?
+        } catch {
+            e => e.text()
+        }
+        assert style == "Unavailable: browser APIs cannot be used here"
+        // An overload, optional arguments, and a result that may be null.
+        let gl = WebGLRenderingContext { object: here() }
+        let made = try {
+            gl.bind_buffer(mut cx, WebGLRenderingContext.ARRAY_BUFFER, .None)?
+            gl.buffer_data_with_data(mut cx, WebGLRenderingContext.ARRAY_BUFFER, .Some(.Floats([0.5, 0.25])), WebGLRenderingContext.DYNAMIC_DRAW)?
+            if gl.create_shader(mut cx, WebGLRenderingContext.VERTEX_SHADER)? is .Some(_) { "shader" } else { "none" }
+        } catch {
+            e => e.name.clone()
+        }
+        assert made == "Unavailable"
+        // A static method, a constructor, a namespace, and a list as the result.
+        let supported = try { CSS.supports(mut cx, "display", "grid")? } catch { e => e.is_unavailable() }
+        assert supported
+        let constructed = try { AudioContext.new(mut cx, .Some(AudioContextOptions.new().sample_rate(48000.0)))?.object.id } catch { e => 99 }
+        assert constructed == 99
+        let granted = try { Notification.permission(mut cx)? } catch { e => NotificationPermission.Unknown }
+        assert granted == NotificationPermission.Unknown
+        let found = try { Element { object: here() }.get_attribute_names(mut cx)?.len() } catch { e => 99 }
+        assert found == 99
+        assert Window.current(mut cx) is .None
+        let played = try {
+            play_tone(mut cx)?
+            "playing"
+        } catch {
+            e => e.name.clone()
+        }
+        assert played == "Unavailable"
+    }
+}
+
+test "calls that return nothing join the batch" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<u32, u32> = scui.Cx.new()
+        let context = CanvasRenderingContext2D { object: here() }
+        cx.queueing = true
+        let before = cx.ops.len()
+        let queued = try {
+            context.fill_rect(mut cx, 1.0, 2.0, 3.0, 4.0)?
+            context.set_global_alpha(mut cx, 0.5)?
+            true
+        } catch {
+            scui.js.Error { .. } => false
+        }
+        assert queued
+        // Six words for each call, three for each number.
+        assert cx.ops.len() - before == 6 + 4 * 3 + 6 + 3
+        // One whose result is needed is made at once.
+        let measured = try { context.measure_text(mut cx, "x")?.object.id } catch { e => 99 }
+        assert measured == 99
+    }
+}
+
+test "constants" {
+    assert WebGLRenderingContext.ARRAY_BUFFER == 34962
+    assert WebGLRenderingContext.COLOR_BUFFER_BIT == 16384
+    assert WebGL2RenderingContext.ARRAY_BUFFER == WebGLRenderingContext.ARRAY_BUFFER
+    assert WebGL2RenderingContext.TIMEOUT_IGNORED == -1
+    assert (GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST) == 40
+    assert Node.DOCUMENT_POSITION_CONTAINS == 8
+}
+
+fn show(dictionary: scui.js.Value) -> str {
+    let out = ""
+    if dictionary is .Record(fields) {
+        for f in fields {
+            out.push("${f.name}=${f.value.show()} ")
+        }
+    }
+    out
+}
+
+test "dictionaries are built field by field" {
+    let buffer = GPUBufferDescriptor.new(64, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST).label("particles").size(128)
+    assert show(buffer.js) == "size=Number(128) usage=Number(40) label=String(\"particles\") "
+    // Enumerations, classes, lists and other dictionaries as fields.
+    let attribute = GPUVertexAttribute.new(.Float32x4, 0, 0)
+    assert show(attribute.js) == "format=String(\"float32x4\") offset=Number(0) shaderLocation=Number(0) "
+    let layout = GPUVertexBufferLayout.new(16, [attribute]).step_mode(.Instance)
+    assert show(layout.js) == "arrayStride=Number(16) attributes=List(1) stepMode=String(\"instance\") "
+    let listener = AddEventListenerOptions.new().once(true).signal(AbortSignal { object: scui.js.Object { id: 7 } })
+    assert show(listener.js) == "once=Bool(true) signal=Object(7) "
+    // Only one that came from JS can be read.
+    provide { scui.Sys } {
+        let cx: scui.Cx<u32, u32> = scui.Cx.new()
+        let size = try {
+            let _ = buffer.get_size(mut cx)?
+            "read"
+        } catch {
+            e => e.name.clone()
+        }
+        assert size == "TypeError"
+        let attributes = WebGLContextAttributes { js: .Object(here()) }
+        let alpha = try {
+            let _ = attributes.get_alpha(mut cx)?
+            "read"
+        } catch {
+            e => e.name.clone()
+        }
+        assert alpha == "Unavailable"
+    }
+}
+
+test "enumerations go to text and back" {
+    assert GPUTextureFormat.Rgba8unorm.text() == "rgba8unorm"
+    assert GPUTextureFormat.from_text("bgra8unorm") == GPUTextureFormat.Bgra8unorm
+    assert GPUTextureFormat.from_text(GPUTextureFormat.Depth24plusStencil8.text()) == GPUTextureFormat.Depth24plusStencil8
+    assert GPUTextureFormat.from_text("a format of the future") == GPUTextureFormat.Unknown
+    assert GPUTextureFormat.Unknown.text() == ""
+    assert CanvasFillRule.from_text("evenodd").text() == "evenodd"
+    // Names that Blood could not have as they are.
+    assert GPUTextureViewDimension.N2d.text() == "2d"
+    assert WebGLPowerPreference.Default.text() == "default"
+}
+
+test "a class is also each of its parents" {
+    let canvas = HTMLCanvasElement { object: scui.js.Object { id: 5 } }
+    assert canvas.as_html_element().object.id == 5
+    assert canvas.as_element().as_node().as_event_target() == canvas.as_event_target()
+    assert std.Default.default<HTMLCanvasElement>().object == scui.js.global()
+}

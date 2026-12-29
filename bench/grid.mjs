@@ -9,9 +9,10 @@ import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from '../bin/serve.mjs';
-import { buildAll } from './build.mjs';
+import { RUST_NAME } from './baseline.mjs';
+import { buildAll, RUST } from './build.mjs';
 
-const VERSIONS = { vanilla: 'vanilla/', 'super-crunch-ui': 'super-crunch-ui/', solid: 'solid/', 'react (tuned)': 'react/?tuned', react: 'react/' };
+const VERSIONS = { vanilla: 'vanilla/', 'super-crunch-ui': 'super-crunch-ui/', [RUST_NAME]: `${RUST}/`, solid: 'solid/', 'react (tuned)': 'react/?tuned', react: 'react/' };
 const LOADS = [
   { size: 100, percent: 1 }, { size: 100, percent: 10 }, { size: 100, percent: 50 }, { size: 200, percent: 10 }, { size: 200, percent: 50 },
   { size: 300, percent: 10 }, { size: 300, percent: 50 },

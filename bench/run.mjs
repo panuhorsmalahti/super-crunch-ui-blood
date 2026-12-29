@@ -13,7 +13,8 @@ import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from '../bin/serve.mjs';
-import { buildAll } from './build.mjs';
+import { RUST_NAME } from './baseline.mjs';
+import { buildAll, RUST } from './build.mjs';
 
 const flag = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -21,7 +22,8 @@ const flag = (name, fallback) => {
 };
 const rounds = flag('rounds', 5);
 const warm = flag('warm', 10);
-const FRAMEWORKS = ['vanilla', 'super-crunch-ui', 'solid', 'react'];
+const FRAMEWORKS = ['vanilla', 'super-crunch-ui', RUST_NAME, 'solid', 'react'];
+const directory = (framework) => (framework === RUST_NAME ? RUST : framework);
 
 // `before` runs ahead of every sample, and is not timed.
 const OPERATIONS = [
@@ -51,8 +53,8 @@ for (let round = 0; round < rounds; round++) {
   for (let k = 0; k < FRAMEWORKS.length; k++) {
     const framework = FRAMEWORKS[(k + round) % FRAMEWORKS.length];
     const page = await browser.newPage();
-    await page.goto(`${server.url}rows/${framework}/`);
-    await page.waitForFunction((f) => (f === 'super-crunch-ui' ? window.app : document.querySelector('#run')), framework);
+    await page.goto(`${server.url}rows/${directory(framework)}/`);
+    await page.waitForFunction((wasm) => (wasm ? window.app : document.querySelector('#run')), framework.startsWith('super-crunch-ui'));
     for (const operation of OPERATIONS) {
       const samples = await page.evaluate(measure, { ...operation, warm });
       results[operation.name][framework].script.push(...samples.map((s) => s[0]));

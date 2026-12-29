@@ -1,0 +1,57 @@
+namespace media
+
+test "particles are the same every time, and stay in the picture" {
+    let p = particles(100)
+    let again = particles(100)
+    assert p.all.len() == 400
+    for i in 0..400 {
+        assert p.all[i] == again.all[i]
+    }
+    for _ in 0..500 {
+        p.step()
+    }
+    let moved = false
+    for i in 0..100 {
+        assert p.all[i * 4] > -0.02 && p.all[i * 4] < 1.02
+        assert p.all[i * 4 + 1] > -0.02 && p.all[i * 4 + 1] < 1.02
+        if p.all[i * 4] != again.all[i * 4] { moved = true }
+    }
+    assert moved
+}
+
+test "numbers from the page" {
+    assert hertz("440") == 440.0 && hertz("") == 440.0 && hertz("abc") == 440.0 && hertz("880") == 880.0
+    assert whole(48000.0) == "48000" && whole(640.0) == "640"
+    assert blank("") && blank(" \n") && !blank("error: x")
+}
+
+test "the page is built, and says so where there is no browser" {
+    provide { scui.Sys } {
+        let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+        let m = init(mut cx)
+        scui.boot(mut m, mut cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        let page = scui.html(cx)
+        assert page.starts_with("<h1>Graphics, sound and video</h1><main><section><h2>Canvas 2D</h2><canvas height=\"400\" id=\"canvas-2d\" width=\"640\"></canvas>")
+        assert page.contains("<output id=\"gl-status\"></output>")
+        assert page.contains("<output id=\"gpu-status\">starting</output>")
+        assert page.contains("<video id=\"video\" muted=\"\" playsinline=\"\"></video>")
+        assert page.contains("<output id=\"video-status\">stopped</output>")
+        assert page.contains("<button id=\"tone\">Play a tone</button>")
+        assert page.contains("<output id=\"audio-status\">silent</output>")
+        assert page.contains("<canvas height=\"10\" hidden=\"\" width=\"10\"></canvas>")
+
+        // What the first frame would start, without a browser to start it in.
+        scui.send(mut m, mut cx, .Start2d) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output>Unavailable: browser APIs cannot be used here</output>")
+        scui.send(mut m, mut cx, .StartGl) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"gl-status\">Unavailable: browser APIs cannot be used here</output>")
+        scui.send(mut m, mut cx, .StartGpu) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"gpu-status\">Unavailable: browser APIs cannot be used here</output>")
+        scui.fire(mut m, mut cx, "tone", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"audio-status\">Unavailable: browser APIs cannot be used here</output>")
+        scui.fire(mut m, mut cx, "film", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"video-status\">Unavailable: browser APIs cannot be used here</output>")
+        scui.fire(mut m, mut cx, "measure", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        assert scui.html(cx).contains("<output id=\"cost\"></output>")
+    }
+}

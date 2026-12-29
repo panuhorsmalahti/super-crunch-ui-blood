@@ -4,9 +4,12 @@ import { join, resolve } from 'node:path';
 import babel from '@babel/core';
 import * as esbuild from 'esbuild';
 import { build as buildWasm, inlineStyles } from '../bin/build.mjs';
+import { buildRust } from './baseline.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 export const OUT = join(ROOT, 'target', 'bench');
+/** The directory of the Rust version, next to the others. */
+export const RUST = 'super-crunch-ui-rust';
 
 const solid = {
   name: 'solid',
@@ -31,6 +34,7 @@ export async function buildAll(apps = ['rows', 'grid'], { out: root = OUT, singl
   await rm(root, { recursive: true, force: true });
   for (const app of apps) {
     await buildWasm(join(ROOT, 'examples', app), { out: join(root, app, 'super-crunch-ui'), singleFile });
+    await buildRust(app, { out: join(root, app, RUST), singleFile });
     for (const name of VERSIONS[app]) {
       const ext = name === 'vanilla' ? 'js' : 'jsx';
       const out = join(root, app, name);

@@ -1,0 +1,8 @@
+/// The table from js-framework-benchmark, used by `npm run bench`.
+Package {
+    name: "rows"
+    version: "0.1.0"
+    entry: "rows.ww_start"
+    deps: [Dep { name: "scui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["ww_*"] }
+}

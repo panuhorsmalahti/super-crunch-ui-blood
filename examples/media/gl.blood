@@ -1,0 +1,90 @@
+// WebGL: all particles in one draw call.
+namespace media
+
+const VERTEX: str = "\nattribute vec4 particle;\nvarying vec3 color;\nvoid main() {\n    color = vec3(particle.x, 0.6, particle.y);\n    gl_Position = vec4(particle.xy * 2.0 - 1.0, 0.0, 1.0);\n    gl_PointSize = 2.0;\n}"
+const FRAGMENT: str = "\nprecision mediump float;\nvarying vec3 color;\nvoid main() { gl_FragColor = vec4(color, 1.0); }"
+
+/// Particles of the WebGL and WebGPU renderers.
+pub const COUNT: u64 = 50_000
+
+/// Nothing but what an empty log is padded with.
+fn blank(text: [u8]) -> bool {
+    for b in text {
+        if b != 0 && b != 10 && b != 32 { return false }
+    }
+    true
+}
+
+// The typed bindings of `scui.api`, generated from the standards: the names
+// and the types of the arguments are checked when this is compiled.
+
+fn shader(mut cx: scui.Cx<Msg, Part>, gl: scui.api.WebGLRenderingContext, program: scui.api.WebGLProgram, kind: u32, source: str) needs { scui.Sys } fails { scui.js.Error } {
+    let .Some(shader) = gl.create_shader(mut cx, kind)? else { return }
+    gl.shader_source(mut cx, shader, source)?
+    gl.compile_shader(mut cx, shader)?
+    if gl.get_shader_info_log(mut cx, shader)? is .Some(text) {
+        if !blank(text) { fail scui.js.error("ShaderError", text) }
+    }
+    gl.attach_shader(mut cx, program, shader)?
+}
+
+fn setup_gl(mut cx: scui.Cx<Msg, Part>) -> scui.api.WebGLRenderingContext needs { scui.Sys } fails { scui.js.Error } {
+    let canvas = scui.api.HTMLCanvasElement { object: scui.js.element(mut cx, E_CANVAS_GL)? }
+    let gl = scui.api.WebGLRenderingContext { object: canvas.get_context(mut cx, "webgl", .None)?.object()? }
+    let program = gl.create_program(mut cx)?
+    shader(mut cx, gl, program, scui.api.WebGLRenderingContext.VERTEX_SHADER, VERTEX)?
+    shader(mut cx, gl, program, scui.api.WebGLRenderingContext.FRAGMENT_SHADER, FRAGMENT)?
+    gl.link_program(mut cx, program)?
+    gl.use_program(mut cx, .Some(program))?
+    let buffer = gl.create_buffer(mut cx)?
+    gl.bind_buffer(mut cx, scui.api.WebGLRenderingContext.ARRAY_BUFFER, .Some(buffer))?
+    let location = gl.get_attrib_location(mut cx, program, "particle")?.to_u32()
+    gl.enable_vertex_attrib_array(mut cx, location)?
+    gl.vertex_attrib_pointer(mut cx, location, 4, scui.api.WebGLRenderingContext.FLOAT, false, 0, 0)?
+    gl.clear_color(mut cx, 0.05, 0.07, 0.09, 1.0)?
+    gl
+}
+
+fn start_gl(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    try {
+        let gl = setup_gl(mut cx)?.object
+        scui.js.keep(mut cx, gl)
+        m.gl = gl
+        m.gl_status.set(mut cx, "${COUNT} particles")
+        let _ = cx.frames(.FrameGl)
+    } catch {
+        e => m.gl_status.set(mut cx, e.text())
+    }
+}
+
+fn draw_gl(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } fails { scui.js.Error } {
+    let gl = scui.api.WebGLRenderingContext { object: m.gl }
+    // Uploaded straight from wasm memory, without a copy: the typed
+    // `buffer_data_with_data` takes a value, which would be one.
+    scui.js.begin(mut cx, false)
+    scui.js.arg_number(mut cx, scui.api.WebGLRenderingContext.ARRAY_BUFFER.to_f64())
+    scui.js.arg_f32s(mut cx, m.gl_particles.all, true)
+    scui.js.arg_number(mut cx, scui.api.WebGLRenderingContext.DYNAMIC_DRAW.to_f64())
+    let _ = scui.js.invoke(mut m, mut cx, scui.INVOKE_CALL, gl.object, "bufferData")?
+    // With the DOM changes of this frame.
+    let outer = cx.queueing
+    cx.queueing = true
+    let failure = try {
+        gl.clear(mut cx, scui.api.WebGLRenderingContext.COLOR_BUFFER_BIT)?
+        gl.draw_arrays(mut cx, scui.api.WebGLRenderingContext.POINTS, 0, COUNT.to_i32())?
+        ""
+    } catch {
+        e => e.text()
+    }
+    cx.queueing = outer
+    if failure != "" { fail scui.js.error("Error", failure) }
+}
+
+fn frame_gl(mut m: Model, mut cx: scui.Cx<Msg, Part>) needs { scui.Sys } {
+    m.gl_particles.step()
+    try {
+        draw_gl(mut m, mut cx)?
+    } catch {
+        e => m.gl_status.set(mut cx, e.text())
+    }
+}

@@ -12,12 +12,16 @@
 // shows the difference.
 //
 //   node bench/tracker.mjs [--rounds 5] [--samples 10] [--n 20000] [--warm 10] [--only solid,react] [--op search] [--serve]
+//
+// `super-crunch-ui` is this repository, written in Blood. `super-crunch-ui (Rust)`
+// is the Rust implementation it was converted from: see `bench/baseline.mjs`.
 import { mkdir, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from '../bin/serve.mjs';
-import { buildAll } from './build.mjs';
+import { RUST_NAME } from './baseline.mjs';
+import { buildAll, RUST } from './build.mjs';
 
 const option = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -27,7 +31,8 @@ const rounds = Number(option('rounds', 5));
 const samples = Number(option('samples', 10));
 const count = Number(option('n', 20000));
 const warm = Number(option('warm', 10));
-const ALL = ['super-crunch-ui', 'solid', 'react'];
+const ALL = ['super-crunch-ui', RUST_NAME, 'solid', 'react'];
+const directory = (framework) => (framework === RUST_NAME ? RUST : framework);
 const FRAMEWORKS = option('only') ? option('only').split(',') : ALL;
 
 const click = (selector) => ({ do: 'click', selector });
@@ -78,8 +83,8 @@ for (let round = 0; round < rounds; round++) {
     const framework = FRAMEWORKS[(k + round) % FRAMEWORKS.length];
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on('pageerror', (error) => { throw new Error(`${framework}: ${error.message}`); });
-    await page.goto(`${server.url}tracker/${framework}/?n=${count}`);
-    await page.waitForFunction((f) => (f === 'super-crunch-ui' ? window.app : document.querySelector('#search')), framework);
+    await page.goto(`${server.url}tracker/${directory(framework)}/?n=${count}`);
+    await page.waitForFunction((wasm) => (wasm ? window.app : document.querySelector('#search')), framework.startsWith('super-crunch-ui'));
     for (const operation of OPERATIONS) {
       const result = await page.evaluate(measure, { ...operation, samples, warm });
       results[operation.name][framework].script.push(...result.times.map((s) => s[0]));

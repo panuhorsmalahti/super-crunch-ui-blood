@@ -1,5 +1,5 @@
 // Data and logic of the issue tracker, shared by the React and Solid versions.
-// examples/tracker/src/model.rs is the same thing in Rust: every version works
+// examples/tracker/model.blood is the same thing in Blood: every version works
 // on the same issues, with the same algorithms, and renders the same page.
 
 export const STATUSES = ['Backlog', 'Todo', 'In progress', 'In review', 'Done'];
