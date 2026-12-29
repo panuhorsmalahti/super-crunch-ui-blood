@@ -453,6 +453,8 @@ pub fn arg_u16s<M, P>(mut cx: scui.Cx<M, P>, data: [u16], view: bool) needs { sc
 /// The value JS left for us. An object's handle joins the pool of this batch.
 fn result<M, P>(mut cx: scui.Cx<M, P>) -> Value needs { scui.Sys } {
     let tag = scui.Sys.result_tag()
+    // First what most calls answer: nothing.
+    if tag == scui.VALUE_UNDEFINED { return .Undefined }
     if tag == scui.VALUE_NULL { return .Null }
     if tag == scui.VALUE_FALSE { return .Bool(false) }
     if tag == scui.VALUE_TRUE { return .Bool(true) }
@@ -491,7 +493,7 @@ pub fn thrown<M, P>(mut cx: scui.Cx<M, P>, value: Value) -> Error needs { scui.S
 // ---- calls that JS cannot answer by calling the app ------------------------------------
 //
 // The calls further down move the app's state to where a nested call finds
-// it, and back: about half a microsecond. These do not, and cost what the
+// it, and back: about a third of a microsecond. These do not, and cost what the
 // call itself costs. They are for the many calls that cannot lead back into
 // the app before they return: reading a property, drawing, arithmetic. If JS
 // calls the app during one anyway (a callback that an array method runs, an

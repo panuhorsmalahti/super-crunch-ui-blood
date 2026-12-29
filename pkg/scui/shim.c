@@ -158,6 +158,34 @@ typedef struct {
 static Name *names;
 static uint32_t names_capacity, names_count;
 
+/// Whether two texts of `len` bytes are equal, looking at four or eight bytes
+/// at a time. The last look may cover bytes that an earlier one has seen.
+static int same(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (len >= 8) {
+        uint64_t x, y;
+        for (size_t i = 0; i + 8 <= len; i += 8) {
+            __builtin_memcpy(&x, a + i, 8);
+            __builtin_memcpy(&y, b + i, 8);
+            if (x != y) return 0;
+        }
+        __builtin_memcpy(&x, a + len - 8, 8);
+        __builtin_memcpy(&y, b + len - 8, 8);
+        return x == y;
+    }
+    if (len >= 4) {
+        uint32_t x, y, z, w;
+        __builtin_memcpy(&x, a, 4);
+        __builtin_memcpy(&y, b, 4);
+        __builtin_memcpy(&z, a + len - 4, 4);
+        __builtin_memcpy(&w, b + len - 4, 4);
+        return x == y && z == w;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
 // The names asked for last, by length and first and last letter: a loop
 // that draws asks for the same few, many thousands of times.
 static const uint8_t *recent[32];
@@ -166,11 +194,7 @@ static uint32_t recent_len[32];
 static const uint8_t *intern(const uint8_t *text, size_t len) {
     uint32_t slot = len ? ((uint32_t)len ^ text[0] ^ (uint32_t)text[len - 1] << 2) & 31 : 0;
     const uint8_t *known = recent[slot];
-    if (known && recent_len[slot] == len) {
-        size_t i = 0;
-        while (i < len && known[i] == text[i]) i++;
-        if (i == len) return known;
-    }
+    if (known && recent_len[slot] == len && same(known, text, len)) return known;
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < len; i++) hash = (hash ^ text[i]) * 16777619u;
     if (names_count * 2 >= names_capacity) {
@@ -225,30 +249,33 @@ static size_t fixes_len, fixes_capacity;
 // What JS answered: a tag, padding, and eight bytes.
 static uint32_t result[4] __attribute__((aligned(8)));
 
-static void push(uint32_t word) {
-    if (args_len == args_capacity) {
-        size_t capacity = args_capacity ? args_capacity * 2 : 64;
+/// Room for `words` more words of arguments: where to write them.
+static uint32_t *room(size_t words) {
+    if (args_len + words > args_capacity) {
+        size_t capacity = (args_len + words) * 2 + 64;
         args = grow(args, args_capacity * 4, capacity * 4, 8);
         args_capacity = capacity;
     }
-    args[args_len++] = word;
+    uint32_t *at = args + args_len;
+    args_len += words;
+    return at;
 }
+
+static void push(uint32_t word) { *room(1) = word; }
 
 void scui_arg_reset(void) { args_len = texts_len = fixes_len = 0; }
 void scui_arg_word(uint32_t word) { push(word); }
 
 void scui_arg_number(double value) {
-    uint64_t bits;
-    __builtin_memcpy(&bits, &value, 8);
-    push(5);
-    push((uint32_t)bits);
-    push((uint32_t)(bits >> 32));
+    uint32_t *at = room(3);
+    at[0] = 5;
+    __builtin_memcpy(at + 1, &value, 8);
 }
 
 void scui_arg_bigint(int64_t value) {
-    push(13);
-    push((uint32_t)(uint64_t)value);
-    push((uint32_t)((uint64_t)value >> 32));
+    uint32_t *at = room(3);
+    at[0] = 13;
+    __builtin_memcpy(at + 1, &value, 8);
 }
 
 void scui_arg_text(const uint8_t *text, size_t len) {
