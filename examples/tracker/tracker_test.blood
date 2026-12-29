@@ -69,7 +69,7 @@ test "the tracker lists, filters, sorts, edits and shows a board" {
         assert shown == (if found < 100 { found } else { 100 })
         assert occurrences(page, "login") >= shown
         for index in m.matched.value.order {
-            assert m.issues.value[index].title_lc.contains("login")
+            assert std.text.lower(m.titles.shown[index]).contains("login")
         }
 
         // A status: the facets still say what each status would add.
@@ -89,7 +89,7 @@ test "the tracker lists, filters, sorts, edits and shows a board" {
         let page = scui.html(cx)
         assert page.contains("<th aria-sort=\"ascending\"><button class=\"sort\" data-sort=\"title\">Title</button></th>")
         let first = m.matched.value.order[0]
-        assert between(page, "<span class=\"t\">", "</span>") == m.issues.value[first].title
+        assert between(page, "<span class=\"t\">", "</span>") == m.titles.shown[first]
         scui.send(mut m, mut cx, .SortBy(COL_TITLE)) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
         assert scui.html(cx).contains("<th aria-sort=\"descending\"><button class=\"sort\" data-sort=\"title\">Title</button></th>")
         scui.fire(mut m, mut cx, "reset", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
@@ -109,8 +109,7 @@ test "the tracker lists, filters, sorts, edits and shows a board" {
         cx.event.value = "Renamed by the test"
         scui.fire(mut m, mut cx, "title", "input") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
         let page = scui.html(cx)
-        assert m.issues.value[chosen].title == "Renamed by the test"
-        assert m.issues.value[chosen].title_lc == "renamed by the test"
+        assert m.titles.shown[chosen] == "Renamed by the test"
         assert page.contains("<td class=\"id\">TRK-${id}</td><td class=\"title\"><span class=\"t\">Renamed by the test</span>")
 
         cx.event.value = "4"
@@ -165,6 +164,8 @@ test "the tracker lists, filters, sorts, edits and shows a board" {
         let page = scui.html(cx)
         assert occurrences(page, "<span class=\"status s4\">Done</span>") == occurrences(page, "<td class=\"id\">")
         scui.fire(mut m, mut cx, "reload", "click") { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
-        assert m.issues.value == generate(3000)
+        let fresh: Titles = std.Default.default<Titles>()
+        assert m.issues.value == generate(3000, mut fresh)
+        assert m.titles.shown == fresh.shown
     }
 }

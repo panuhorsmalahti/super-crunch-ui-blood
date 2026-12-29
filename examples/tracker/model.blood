@@ -61,25 +61,80 @@ const COMMENTS: [str; 10] = [
     "Needs a test before merging.", "Thanks, that helps.",
 ]
 
-@derive(Eq, std.Default)
+/// What sorting, filtering and a row read of an issue. It is 16 bytes, so
+/// that four fit in one line of the processor's cache: with thousands of
+/// issues, going through them is mostly waiting for memory. The titles are
+/// kept apart, in `Titles`.
+@derive(Copy, Eq, std.Default)
 pub struct Issue {
     pub id: u32
-    pub title: str
-    /// Lowercase, for searching.
-    pub title_lc: str
+    pub updated: u32
+    /// One bit per label.
+    pub labels: u16
     pub status: u8
     pub priority: u8
     pub assignee: u8
     pub points: u8
-    /// One bit per label.
-    pub labels: u16
     pub comments: u8
-    pub updated: u32
 }
 
-pub fn Issue.set_title(mut issue: Issue, title: str) {
-    issue.title = title.clone()
-    issue.title_lc = std.text.lower(title)
+/// The titles of the issues, each at the index of its issue.
+@derive(Eq, std.Default)
+pub struct Titles {
+    /// As shown.
+    pub shown: Vec<str>
+    /// In lowercase and one after the other, for searching. A search reads
+    /// them in the order they are stored in, which is the order memory is
+    /// fast in.
+    pub lower: Vec<u8>
+    /// Where in `lower` the title of each issue starts, and how long it is.
+    pub starts: Vec<u32>
+    pub lens: Vec<u32>
+    /// How much of `lower` belongs to titles that have been replaced.
+    pub stale: u64
+}
+
+/// Replaced titles are left where they are until they take up this much.
+const STALE_MAX: u64 = 65_536
+
+pub fn Titles.clear(mut t: Titles) {
+    t.shown.clear()
+    t.lower.clear()
+    t.starts.clear()
+    t.lens.clear()
+    t.stale = 0
+}
+
+pub fn Titles.push(mut t: Titles, move title: str) {
+    let lower = std.text.lower(title)
+    t.starts.push(t.lower.len().to_u32())
+    t.lens.push(lower.len().to_u32())
+    t.lower.push_str(lower)
+    t.shown.push(move title)
+}
+
+pub fn Titles.set(mut t: Titles, index: u64, title: str) {
+    t.shown[index] = title.clone()
+    t.stale += t.lens[index].to_u64()
+    if t.stale > STALE_MAX {
+        t.rebuild()
+        return
+    }
+    let lower = std.text.lower(title)
+    t.starts[index] = t.lower.len().to_u32()
+    t.lens[index] = lower.len().to_u32()
+    t.lower.push_str(lower)
+}
+
+fn Titles.rebuild(mut t: Titles) {
+    t.lower.clear()
+    t.stale = 0
+    for i in 0..t.shown.len() {
+        let lower = std.text.lower(t.shown[i])
+        t.starts[i] = t.lower.len().to_u32()
+        t.lens[i] = lower.len().to_u32()
+        t.lower.push_str(lower)
+    }
 }
 
 /// The generator of the other benchmarks: 24 random bits.
@@ -89,8 +144,10 @@ pub fn next(mut seed: u32) -> u64 {
     (seed >> 8).to_u64()
 }
 
-/// Issue `id` is at index `id - 1`, always.
-pub fn generate(count: u64) -> Vec<Issue> {
+/// Issue `id` is at index `id - 1`, always. The titles go to `titles`, which
+/// is emptied first.
+pub fn generate(count: u64, mut titles: Titles) -> Vec<Issue> {
+    titles.clear()
     let seed: u32 = 1
     let out: Vec<Issue> = Vec.with_capacity(count)
     for i in 0..count {
@@ -110,17 +167,16 @@ pub fn generate(count: u64) -> Vec<Issue> {
         let points = POINTS[next(mut seed) % 6]
         let updated = NOW - 1 - (next(mut seed) % 129_600).to_u32()
         let comments = (next(mut seed) % 7).to_u8()
+        titles.push(move title)
         out.push(Issue {
             id: i.to_u32() + 1
-            title_lc: std.text.lower(title)
-            title
+            updated
+            labels
             status
             priority
             assignee
             points
-            labels
             comments
-            updated
         })
     }
     out
@@ -145,19 +201,20 @@ pub struct Sort {
 pub const DEFAULT_SORT: Sort = Sort { column: COL_UPDATED, desc: true }
 
 /// The indices of all issues in display order. Equal ones are ordered by id.
-pub fn sort_issues(issues: Vec<Issue>, sort: Sort) -> Vec<u32> {
+pub fn sort_issues(issues: Vec<Issue>, titles: Titles, sort: Sort) -> Vec<u32> {
     let order: Vec<u32> = Vec.with_capacity(issues.len())
     for i in 0..issues.len() {
         order.push(i.to_u32())
     }
-    // One comparator that looks at the column, as in the JS and Rust versions.
-    // `sort_by_key` on a number made of column and id is a radix sort, and ten
-    // times faster here: but then this version would be doing something else.
+    // One comparator that looks at the column, in a sort that may reorder equal
+    // items, as in the Rust version. `sort_by_key` on a number made of column
+    // and id is a radix sort, and several times faster here: but then this
+    // version would be doing something else than the others.
     order.sort_unstable_by { a, b =>
         let primary = match sort.column {
             COL_ID => issues[a].id.cmp(issues[b].id)
             // By bytes, which for these titles is the order JS strings compare in.
-            COL_TITLE => std.text.cmp(issues[a].title, issues[b].title)
+            COL_TITLE => std.text.cmp(titles.shown[a], titles.shown[b])
             COL_STATUS => issues[a].status.cmp(issues[b].status)
             COL_PRIORITY => issues[a].priority.cmp(issues[b].priority)
             COL_ASSIGNEE => issues[a].assignee.cmp(issues[b].assignee)
@@ -179,21 +236,64 @@ pub fn search_terms(query: str) -> Vec<str> {
     out
 }
 
-/// Whether `text` contains `term`. A general search prepares itself in a way
-/// that pays off on long texts. These are short, and there are thousands.
+/// Whether `text` contains `term`.
 pub fn contains(text: [u8], term: [u8]) -> bool {
-    if term.len() == 0 { return true }
-    if text.len() < term.len() { return false }
-    let last = text.len() - term.len()
-    let first = term[0]
-    let at: u64 = 0
-    while at <= last {
-        if text[at] == first {
+    contains_at(text, 0, text.len(), term)
+}
+
+/// Whether the `len` bytes of `hay` from `start` contain `term`. A general
+/// search prepares itself in a way that pays off on long texts. These are
+/// short, and there are thousands.
+///
+/// Sixteen places are tried at a time: a place is worth a look when the first
+/// byte of `term` is there and its last byte where it would end. The sixteen
+/// may reach past the text, into the next one, and what is found there is
+/// left out.
+@overflow(wrap)
+pub fn contains_at(hay: [u8], start: u64, len: u64, term: [u8]) -> bool {
+    let n = term.len()
+    if n == 0 { return true }
+    if len < n { return false }
+    // The last place it can start at.
+    let stop = start + len - n
+    let at = start
+    let first = std.simd.u8x16.splat(term[0])
+    if n == 1 {
+        while at <= stop && at + 16 <= hay.len() {
+            let hits: u32 = (std.simd.u8x16.load(hay, at) == first).bitmask()
+            let room = stop - at
+            if room >= 15 {
+                if hits != 0 { return true }
+            } else {
+                let two: u32 = 2
+                return (hits & ((two << room.to_u32()) - 1)) != 0
+            }
+            at += 16
+        }
+    }
+    let last = std.simd.u8x16.splat(term[n - 1])
+    while at <= stop && at + n + 15 <= hay.len() {
+        let hits: u32 = ((std.simd.u8x16.load(hay, at) == first) & (std.simd.u8x16.load(hay, at + n - 1) == last)).bitmask()
+        let room = stop - at
+        if room < 15 {
+            let two: u32 = 2
+            hits = hits & ((two << room.to_u32()) - 1)
+        }
+        while hits != 0 {
+            let k = at + hits.trailing_zeros().to_u64()
+            if n <= 2 || std.bytes.eq(hay[k + 1..k + n - 1], term[1..n - 1]) { return true }
+            hits = hits & (hits - 1)
+        }
+        at += 16
+    }
+    // Where sixteen bytes would reach past the end of `hay`.
+    while at <= stop {
+        if hay[at] == term[0] {
             let k: u64 = 1
-            while k < term.len() && text[at + k] == term[k] {
+            while k < n && hay[at + k] == term[k] {
                 k += 1
             }
-            if k == term.len() { return true }
+            if k == n { return true }
         }
         at += 1
     }
@@ -220,40 +320,55 @@ impl std.Default for Matched {
 }
 
 /// `statuses` has one bit per status; none set means all.
-pub fn matching(issues: Vec<Issue>, sorted: Vec<u32>, terms: Vec<str>, statuses: u8, priority: i32, assignee: i32) -> Matched {
+///
+/// What does not depend on the order is worked out first, going through the
+/// issues as they are stored. The order then only has to look up one byte an
+/// issue.
+pub fn matching(issues: Vec<Issue>, titles: Titles, sorted: Vec<u32>, terms: Vec<str>, statuses: u8, priority: i32, assignee: i32) -> Matched {
     let out = Matched { order: [], facets: [0, 0, 0, 0, 0], points: 0 }
-    for index in sorted {
-        if priority != ANY && priority != issues[index].priority.to_i32() { continue }
-        if assignee != ANY && assignee != issues[index].assignee.to_i32() { continue }
-        let found = true
-        for term in terms {
-            if !contains(issues[index].title_lc, term) {
-                found = false
-                break
+    let keep: Vec<u8> = Vec.zeroed_u8(issues.len())
+    let kept: u64 = 0
+    let bit: u8 = 1
+    for i in 0..issues.len() {
+        let issue = issues[i]
+        if priority != ANY && priority != issue.priority.to_i32() { continue }
+        if assignee != ANY && assignee != issue.assignee.to_i32() { continue }
+        if terms.len() > 0 {
+            let start = titles.starts[i].to_u64()
+            let len = titles.lens[i].to_u64()
+            let found = true
+            for term in terms {
+                if !contains_at(titles.lower, start, len, term) {
+                    found = false
+                    break
+                }
             }
+            if !found { continue }
         }
-        if !found { continue }
-        let status = issues[index].status
-        out.facets[status] += 1
-        let bit: u8 = 1
-        if statuses == 0 || (statuses & (bit << status)) != 0 {
-            out.order.push(index)
-            out.points += issues[index].points.to_u32()
+        out.facets[issue.status] += 1
+        if statuses == 0 || (statuses & (bit << issue.status)) != 0 {
+            keep[i] = 1
+            kept += 1
+            out.points += issue.points.to_u32()
         }
+    }
+    out.order = Vec.with_capacity(kept)
+    for index in sorted {
+        if keep[index] != 0 { out.order.push(index) }
     }
     out
 }
 
 /// What a row or card shows of an issue, as one number: when it is the same,
 /// the row is up to date.
-pub fn stamp(issue: Issue) -> u64 {
+pub fn stamp(issue: Issue, title: str) -> u64 {
     let s = scui.mix(issue.updated.to_u64(), issue.status.to_u64())
     let s = scui.mix(s, issue.priority.to_u64())
     let s = scui.mix(s, issue.assignee.to_u64())
     let s = scui.mix(s, issue.points.to_u64())
     let s = scui.mix(s, issue.labels.to_u64())
     let s = scui.mix(s, issue.comments.to_u64())
-    scui.mix_text(s, issue.title)
+    scui.mix_text(s, title)
 }
 
 @derive(Eq, std.Default)
@@ -266,7 +381,7 @@ pub struct BoardColumn {
     pub count: u32
 }
 
-pub fn board_columns(issues: Vec<Issue>, matched: Vec<u32>) -> Vec<BoardColumn> {
+pub fn board_columns(issues: Vec<Issue>, titles: Titles, matched: Vec<u32>) -> Vec<BoardColumn> {
     let columns: Vec<BoardColumn> = []
     for _ in 0..5 {
         columns.push(BoardColumn { cards: [], stamps: [], count: 0 })
@@ -275,7 +390,7 @@ pub fn board_columns(issues: Vec<Issue>, matched: Vec<u32>) -> Vec<BoardColumn> 
         let status = issues[index].status
         if columns[status].count < CARDS {
             columns[status].cards.push(index)
-            columns[status].stamps.push(stamp(issues[index]))
+            columns[status].stamps.push(stamp(issues[index], titles.shown[index]))
         }
         columns[status].count += 1
     }

@@ -10,48 +10,93 @@ test "contains agrees with the standard library" {
     }
 }
 
+/// The lowercase title of an issue, as a search sees it.
+fn lower_of(titles: Titles, index: u64) -> str {
+    let start = titles.starts[index].to_u64()
+    std.text.from_utf8_lossy(titles.lower[start..start + titles.lens[index].to_u64()])
+}
+
+test "a search inside a longer buffer stays inside its text" {
+    let texts = ["", "a", "ab", "login redirect on mobile", "fix the login page of the admin console", "nigol", "aaab", "the last text ends where the buffer ends: login"]
+    let terms = ["a", "ab", "ba", "aab", "login", "mobile", "le", "x", "nfi", "bl", "ef", "e login", "the admin console", "consolen", "login redirect on mobile!", ": login", "loginn"]
+    let hay: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for text in texts {
+        starts.push(hay.len())
+        hay.push_str(text)
+    }
+    for i in 0..texts.len() {
+        for term in terms {
+            assert contains_at(hay, starts[i], texts[i].len(), term) == texts[i].contains(term)
+        }
+        assert contains_at(hay, starts[i], texts[i].len(), "")
+    }
+}
+
 test "issues are the same every time" {
-    let issues = generate(500)
-    assert issues == generate(500)
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(500, mut titles)
+    let again: Titles = std.Default.default<Titles>()
+    assert issues == generate(500, mut again)
+    assert titles == again
     for i in 0..issues.len() {
         assert issues[i].id == i + 1
+        assert lower_of(titles, i) == std.text.lower(titles.shown[i])
     }
-    assert issues[0].title_lc == std.text.lower(issues[0].title)
     // The same data as `bench/apps/tracker-model.js` makes.
     let first = issues[0]
-    assert first.title == "Speed up webhook retries on slow networks"
+    assert titles.shown[0] == "Speed up webhook retries on slow networks"
     assert first.status == 4 && first.priority == 1 && first.assignee == 1 && first.labels == 33
     assert first.points == 3 && first.updated == 29945327 && first.comments == 6
     let last = issues[499]
-    assert last.title == "Refactor file upload on the homepage"
+    assert titles.shown[499] == "Refactor file upload on the homepage"
     assert last.status == 0 && last.priority == 2 && last.assignee == 21 && last.labels == 0
     assert last.points == 8 && last.updated == 29892127 && last.comments == 1
 }
 
+test "titles can be replaced, any number of times" {
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(300, mut titles)
+    let sorted = sort_issues(issues, titles, DEFAULT_SORT)
+    // Often enough for the search text to be tidied up on the way.
+    for round in 0..4000 {
+        let index = (round * 7) % 300
+        titles.set(index, "Renamed ${round} TIMES")
+        assert lower_of(titles, index) == "renamed ${round} times"
+    }
+    assert titles.lower.len() < 300 * 64
+    for i in 0..300 {
+        assert lower_of(titles, i) == std.text.lower(titles.shown[i])
+    }
+    let found = matching(issues, titles, sorted, search_terms("renamed 3999"), 0, ANY, ANY)
+    assert found.order.len() == 1 && found.order[0] == (3999 * 7) % 300
+}
+
 test "sorting is total and reversible" {
-    let issues = generate(500)
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(500, mut titles)
     for column in 0..7 {
-        let up = sort_issues(issues, Sort { column: column.to_u8(), desc: false })
+        let up = sort_issues(issues, titles, Sort { column: column.to_u8(), desc: false })
         assert up.len() == 500
-        assert sort_issues(issues, Sort { column: column.to_u8(), desc: true }).len() == 500
+        assert sort_issues(issues, titles, Sort { column: column.to_u8(), desc: true }).len() == 500
         let seen = up.clone()
         seen.sort_by { a, b => a.cmp(b) }
         for i in 0..seen.len() {
             assert seen[i] == i
         }
     }
-    let by_title = sort_issues(issues, Sort { column: COL_TITLE, desc: false })
+    let by_title = sort_issues(issues, titles, Sort { column: COL_TITLE, desc: false })
     for i in 1..by_title.len() {
-        assert issues[by_title[i - 1]].title <= issues[by_title[i]].title
+        assert titles.shown[by_title[i - 1]] <= titles.shown[by_title[i]]
     }
     // Equal issues are in the order of their ids, in both directions.
-    let up = sort_issues(issues, Sort { column: COL_STATUS, desc: false })
+    let up = sort_issues(issues, titles, Sort { column: COL_STATUS, desc: false })
     for i in 1..up.len() {
         let a = issues[up[i - 1]]
         let b = issues[up[i]]
         assert a.status < b.status || (a.status == b.status && a.id < b.id)
     }
-    let down = sort_issues(issues, Sort { column: COL_STATUS, desc: true })
+    let down = sort_issues(issues, titles, Sort { column: COL_STATUS, desc: true })
     for i in 1..down.len() {
         let a = issues[down[i - 1]]
         let b = issues[down[i]]
@@ -60,27 +105,36 @@ test "sorting is total and reversible" {
 }
 
 test "matching filters and counts" {
-    let issues = generate(2000)
-    let sorted = sort_issues(issues, DEFAULT_SORT)
-    let all = matching(issues, sorted, [], 0, ANY, ANY)
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(2000, mut titles)
+    let sorted = sort_issues(issues, titles, DEFAULT_SORT)
+    let all = matching(issues, titles, sorted, [], 0, ANY, ANY)
     assert all.order == sorted
     assert all.facets[0] + all.facets[1] + all.facets[2] + all.facets[3] + all.facets[4] == 2000
 
     let terms = search_terms("  Login MOBILE ")
     assert terms.len() == 2 && terms[0] == "login" && terms[1] == "mobile"
-    let found = matching(issues, sorted, terms, 0b100, ANY, ANY)
+    let found = matching(issues, titles, sorted, terms, 0b100, ANY, ANY)
     assert !found.order.is_empty()
     let points: u32 = 0
     for index in found.order {
-        assert issues[index].title_lc.contains("login") && issues[index].title_lc.contains("mobile") && issues[index].status == 2
+        let lower = lower_of(titles, index.to_u64())
+        assert lower.contains("login") && lower.contains("mobile") && issues[index].status == 2
         points += issues[index].points.to_u32()
     }
+    // In the order of `sorted`, and nothing that matches is missing.
+    let expected: Vec<u32> = []
+    for index in sorted {
+        let lower = std.text.lower(titles.shown[index])
+        if lower.contains("login") && lower.contains("mobile") && issues[index].status == 2 { expected.push(index) }
+    }
+    assert found.order == expected
     // The facets ignore the status filter itself.
     assert found.facets[2] == found.order.len()
     assert found.facets[0] + found.facets[1] + found.facets[2] + found.facets[3] + found.facets[4] > found.order.len()
     assert found.points == points
 
-    let narrowed = matching(issues, sorted, [], 0, 1, 3)
+    let narrowed = matching(issues, titles, sorted, [], 0, 1, 3)
     assert !narrowed.order.is_empty()
     for index in narrowed.order {
         assert issues[index].priority == 1 && issues[index].assignee == 3
@@ -88,9 +142,10 @@ test "matching filters and counts" {
 }
 
 test "the board shows the first cards of each status" {
-    let issues = generate(2000)
-    let sorted = sort_issues(issues, DEFAULT_SORT)
-    let columns = board_columns(issues, sorted)
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(2000, mut titles)
+    let sorted = sort_issues(issues, titles, DEFAULT_SORT)
+    let columns = board_columns(issues, titles, sorted)
     let total: u32 = 0
     for status in 0..5 {
         total += columns[status].count
@@ -104,7 +159,8 @@ test "the board shows the first cards of each status" {
 }
 
 test "ticks change issues and stamp them" {
-    let issues = generate(2000)
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(2000, mut titles)
     let before = issues.clone()
     let seed: u32 = 7
     tick(mut issues, mut seed, NOW + 1)
@@ -113,7 +169,7 @@ test "ticks change issues and stamp them" {
         if issues[i] != before[i] {
             changed += 1
             assert issues[i].updated == NOW + 1
-            assert stamp(issues[i]) != stamp(before[i])
+            assert stamp(issues[i], titles.shown[i]) != stamp(before[i], titles.shown[i])
         }
     }
     assert changed > 150 && changed <= TICK

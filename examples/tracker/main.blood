@@ -29,6 +29,8 @@ const T_COMMENT: u32 = 10
 pub struct Model {
     pub count: u64
     pub issues: scui.Signal<Vec<Issue>>
+    /// Their titles. A change of one is a change of `issues`.
+    pub titles: Titles
     pub now: scui.Signal<u32>
     pub random: u32
     pub query: scui.Signal<str>
@@ -205,9 +207,12 @@ pub fn init(mut cx: scui.Cx<Msg, Part>) -> Model needs { scui.Sys } {
 
 /// The app's state over `count` issues.
 pub fn create(mut cx: scui.Cx<Msg, Part>, count: u64) -> Model {
+    let titles: Titles = std.Default.default<Titles>()
+    let issues = generate(count, mut titles)
     Model {
         count
-        issues: cx.signal(generate(count))
+        issues: cx.signal(move issues)
+        titles
         now: cx.signal(NOW)
         random: TICK_SEED
         query: cx.signal("")
@@ -314,7 +319,7 @@ pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { s
         }
         // As if everything had been fetched again.
         .Reload => {
-            m.issues.value = generate(m.count)
+            m.issues.value = generate(m.count, mut m.titles)
             m.issues.touch(mut cx)
             m.now.set(mut cx, NOW)
             m.random = TICK_SEED
@@ -322,7 +327,7 @@ pub fn update(mut m: Model, mut cx: scui.Cx<Msg, Part>, move msg: Msg) needs { s
         .EditTitle => {
             let id = editing(m)
             if id > 0 {
-                m.issues.value[id - 1].set_title(cx.event.value)
+                m.titles.set(id - 1, cx.event.value)
                 m.issues.touch(mut cx)
             }
         }
@@ -732,7 +737,7 @@ fn shown(mut m: Model, mut cx: scui.Cx<Msg, Part>) -> u64 {
 
 fn field(mut m: Model, mut cx: scui.Cx<Msg, Part>, index: u64, what: Field) {
     match what {
-        .Title => cx.put(m.issues.value[index].title)
+        .Title => cx.put(m.titles.shown[index])
         .StatusClass => cx.put(STATUS_CLASSES[m.issues.value[index].status])
         .Status => cx.put(STATUSES[m.issues.value[index].status])
         .PriorityClass => cx.put(PRIORITY_CLASSES[m.issues.value[index].priority])
@@ -836,7 +841,7 @@ impl scui.App<Msg, Part> for Model {
             .Sorted => {
                 m.issues.track(mut cx)
                 let sort = m.sort.read(mut cx)
-                let order = sort_issues(m.issues.value, sort)
+                let order = sort_issues(m.issues.value, m.titles, sort)
                 m.sorted.put(mut cx, move order)
             }
             .Matched => {
@@ -848,7 +853,7 @@ impl scui.App<Msg, Part> for Model {
                 let statuses = m.statuses.read(mut cx)
                 let priority = m.priority.read(mut cx)
                 let assignee = m.assignee.read(mut cx)
-                let found = matching(m.issues.value, m.sorted.value, terms, statuses, priority, assignee)
+                let found = matching(m.issues.value, m.titles, m.sorted.value, terms, statuses, priority, assignee)
                 m.matched.put(mut cx, move found)
             }
             .Pages => {
@@ -872,14 +877,14 @@ impl scui.App<Msg, Part> for Model {
                 m.selected.track(mut cx)
                 m.issues.track(mut cx)
                 let id = editing(m)
-                let value = if id == 0 { 0 } else { scui.mix(stamp(m.issues.value[id - 1]), id) }
+                let value = if id == 0 { 0 } else { scui.mix(stamp(m.issues.value[id - 1], m.titles.shown[id - 1]), id) }
                 m.current.put(mut cx, value)
             }
             .Columns => {
                 let id = m.matched.id
                 scui.watch(mut m, mut cx, id)
                 m.issues.track(mut cx)
-                let columns = board_columns(m.issues.value, m.matched.value.order)
+                let columns = board_columns(m.issues.value, m.titles, m.matched.value.order)
                 m.columns.put(mut cx, move columns)
             }
             .Comments => {
@@ -972,7 +977,7 @@ impl scui.App<Msg, Part> for Model {
                 let end = if start + PAGE < count { start + PAGE } else { count }
                 for i in start..end {
                     let index = m.matched.value.order[i]
-                    cx.key_stamped(m.issues.value[index].id.to_u64(), stamp(m.issues.value[index]))
+                    cx.key_stamped(m.issues.value[index].id.to_u64(), stamp(m.issues.value[index], m.titles.shown[index]))
                 }
                 scui.each(mut m, mut cx) { mut m, mut cx, index => row(mut m, mut cx, index) }
             }
@@ -1028,7 +1033,7 @@ impl scui.App<Msg, Part> for Model {
             }
             .DetailTitle => {
                 let index = shown(mut m, mut cx)
-                cx.put(m.issues.value[index].title)
+                cx.put(m.titles.shown[index])
             }
             .DetailStatus => {
                 let index = shown(mut m, mut cx)
