@@ -218,20 +218,24 @@ fn refused() needs { Sys } {
 }
 
 /// The key of the box an app's state is in. An app makes it once, as a constant:
-/// `const STATE: std.hot.BoxKey<scui.State<Model, Msg, Part>> = scui.key<Model, Msg, Part>()`.
-pub fn key<A: std.Storable, M: std.Storable, P: std.Storable>() -> std.hot.BoxKey<State<A, M, P>> {
-    std.hot.box_key<State<A, M, P>>()
+/// `const STATE: std.hot.BoxKey<Vec<scui.State<Model, Msg, Part>>> = scui.key<Model, Msg, Part>()`.
+pub fn key<A: std.Storable, M: std.Storable, P: std.Storable>() -> std.hot.BoxKey<Vec<State<A, M, P>>> {
+    std.hot.box_key<Vec<State<A, M, P>>>()
 }
 
 /// `ww_start`: after `init` has made the model.
-pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
-    let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
+pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    // Behind a list of one, so that taking the state out of the box and
+    // putting it back moves three words and not all of it.
+    let states: Vec<State<A, M, P>> = Vec.with_capacity(1)
+    states.push(move State { m, cx })
+    let handle = std.hot.box_new<Vec<State<A, M, P>>>(move states)
     Sys.state_set(handle)
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            run_start(mut s.m, mut s.cx, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            run_start(mut states[0].m, mut states[0].cx, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
         }
         .Busy => {}
         .Invalid => {}
@@ -240,14 +244,18 @@ pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.St
 
 /// `ww_worker` and `ww_service_worker`: the same app without a page. `m` is
 /// what the worker keeps between messages; there is no view.
-pub fn start_worker<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
-    let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
+pub fn start_worker<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    // Behind a list of one, so that taking the state out of the box and
+    // putting it back moves three words and not all of it.
+    let states: Vec<State<A, M, P>> = Vec.with_capacity(1)
+    states.push(move State { m, cx })
+    let handle = std.hot.box_new<Vec<State<A, M, P>>>(move states)
     Sys.state_set(handle)
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            finish(mut s.m, mut s.cx, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            finish(mut states[0].m, mut states[0].cx, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
         }
         .Busy => {}
         .Invalid => {}
@@ -290,14 +298,14 @@ fn dispatch_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.
 }
 
 /// `ww_dispatch`: handle the event in the buffer. Returns dispatch flags.
-pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return 0 }
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            let flags = dispatch_in(mut s.m, mut s.cx, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            let flags = dispatch_in(mut states[0].m, mut states[0].cx, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
             flags
         }
         .Busy => {
@@ -322,14 +330,14 @@ fn timer_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Sto
 }
 
 /// `ww_timer`.
-pub fn timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return }
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            timer_in(mut s.m, mut s.cx, id, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            timer_in(mut states[0].m, mut states[0].cx, id, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
         }
         .Busy => {
             let park = Sys.park_get()
@@ -352,14 +360,14 @@ fn after_update_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: 
 }
 
 /// `ww_after_update`.
-pub fn after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return }
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            after_update_in(mut s.m, mut s.cx, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            after_update_in(mut states[0].m, mut states[0].cx, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
         }
         .Busy => {
             let park = Sys.park_get()
@@ -380,9 +388,9 @@ fn no_answer(block: u32, count: u32) -> u32 needs { Sys } {
     Sys.arg_finish()
 }
 
-/// Runs the callback and leaves its answer in the argument buffer. What it
-/// returns is an object in the answer, or 0: it has to outlive the batch
-/// that ends here, until the answer is on its way.
+/// Runs the callback and leaves its answer in the argument buffer. An object
+/// in the answer has to outlive the batch that ends here, until the answer
+/// is on its way.
 fn callback_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let outermost = cx.depth == 0
     if outermost { cx.begin_batch() }
@@ -399,14 +407,14 @@ fn callback_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.
 
 /// `ww_callback`: JS called a function made by `scui.js.callback`. Returns
 /// the address of what it answered.
-pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>, id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return no_answer(block, count) }
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            callback_in(mut s.m, mut s.cx, id, block, count, update)
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            callback_in(mut states[0].m, mut states[0].cx, id, block, count, update)
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
             Sys.arg_finish()
         }
         .Busy => {
@@ -425,16 +433,16 @@ pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std
 
 /// `ww_mirror`: whether the mirror is kept. If so, JS finds it where the batch
 /// usually is.
-pub fn mirror<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>) -> u32 needs { Sys } {
+pub fn mirror<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<Vec<State<A, M, P>>>) -> u32 needs { Sys } {
     if Sys.verify() == 0 { return 0 }
     let handle = Sys.state_get()
     if handle == 0 { return 1 }
-    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+    match std.hot.try_box_lease<Vec<State<A, M, P>>>(handle, key) {
         .Claimed(pair) => {
-            let (lease, s) = move pair
-            s.cx.mirror.serialize()
-            Sys.publish(s.cx.mirror.words, s.cx.mirror.heap, if s.cx.after.is_empty() { 0 } else { 1 })
-            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            let (lease, states) = move pair
+            states[0].cx.mirror.serialize()
+            Sys.publish(states[0].cx.mirror.words, states[0].cx.mirror.heap, if states[0].cx.after.is_empty() { 0 } else { 1 })
+            std.hot.box_restore<Vec<State<A, M, P>>>(move lease, move states)
         }
         .Busy => {}
         .Invalid => {}

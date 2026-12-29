@@ -124,13 +124,6 @@ pub struct Link {
     pub next_source: u32
 }
 
-@derive(Copy)
-pub struct Queued {
-    pub seq: u32
-    pub id: u32
-    pub version: u32
-}
-
 /// Owner and observer, to restore after running something.
 @derive(Copy)
 pub struct Context {
@@ -347,7 +340,12 @@ pub struct Cx<M, P> {
     pub owner_version: u32
     pub next_seq: u32
     pub next_run: u32
-    pub queue: Vec<Queued>
+    /// Effects to run: for each, its place in the order of creation in the
+    /// high half and its id in the low one.
+    pub queue: Vec<u64>
+    /// What `sort_queue` works in, kept from one time to the next.
+    pub sort_spare: Vec<u64>
+    pub sort_counts: Vec<u32>
     pub mark_stack: Vec<u32>
 
     pub ops: Vec<u32>
@@ -453,6 +451,8 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
         next_seq: 0
         next_run: 1
         queue: []
+        sort_spare: []
+        sort_counts: []
         mark_stack: []
         ops: []
         strings: std.bytes.Bytes.new()
@@ -836,7 +836,7 @@ fn Cx.mark_subs<M, P>(mut cx: Cx<M, P>, source: u32, state: u8) {
             if n.kind == K_MEMO {
                 cx.mark_stack.push(l.observer)
             } else {
-                cx.queue.push(Queued { seq: n.seq, id: l.observer, version: n.version })
+                cx.queue.push((n.seq.to_u64() << 32) | l.observer.to_u64())
             }
             cx.nodes[l.observer].state = state
         } else if state == DIRTY {

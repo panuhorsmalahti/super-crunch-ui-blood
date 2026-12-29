@@ -992,3 +992,39 @@ test "stamps_of_different_texts_differ" {
         assert scui.mix_text(1, texts[i]) != scui.mix_text(2, texts[i])
     }
 }
+
+test "the_queue_is_sorted_by_order_of_creation" {
+    let cx: scui.Cx<Msg, Part> = scui.Cx.new()
+    let rng: u64 = 0x9E37_79B9
+    // Short and long ones, close together and spread over all 32 bits, and
+    // one after another with the same runtime.
+    for count in [0u64, 1, 2, 3, 47, 48, 49, 300, 2047, 2048, 5000, 70000] {
+        for spread in [1u64, 3, 500, 40000] {
+            let queue: Vec<u64> = Vec.with_capacity(count)
+            let seq: u64 = if spread == 40000 { 0xFFFF_FFFF - count * spread } else { 12345 }
+            let all: u64 = 0
+            for _ in 0..count {
+                seq += 1 + below(mut rng, spread)
+                let entry = (seq << 32) | below(mut rng, 1 << 22)
+                queue.push(entry)
+                all = all ^ entry
+            }
+            // Shuffle.
+            for i in 1..count {
+                let j = below(mut rng, i + 1)
+                let moved = queue[i]
+                queue[i] = queue[j]
+                queue[j] = moved
+            }
+            cx.sort_queue(mut queue)
+            assert queue.len() == count
+            for i in 1..count {
+                assert queue[i - 1] < queue[i]
+            }
+            for i in 0..count {
+                all = all ^ queue[i]
+            }
+            assert all == 0
+        }
+    }
+}

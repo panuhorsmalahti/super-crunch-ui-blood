@@ -3,7 +3,7 @@
 namespace media
 
 /// The key of the box the app's state is in between calls.
-const STATE: std.hot.BoxKey<scui.State<Model, Msg, Part>> = scui.key<Model, Msg, Part>()
+const STATE: std.hot.BoxKey<Vec<scui.State<Model, Msg, Part>>> = scui.key<Model, Msg, Part>()
 
 @export("ww_start")
 pub fn ww_start() {

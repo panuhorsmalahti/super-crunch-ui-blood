@@ -71,11 +71,14 @@ async function optimize(wasm) {
     console.warn('  (install `binaryen` for a smaller module)');
     return wasm;
   }
-  const module = binaryen.readBinary(wasm);
   // What clang uses and every current browser supports. `All` includes proposals.
   const F = binaryen.Features;
-  const features = [F.MutableGlobals, F.SignExt, F.NontrappingFPToInt, F.BulkMemory, F.BulkMemoryOpt, F.SIMD128, F.ReferenceTypes, F.Multivalue, F.CallIndirectOverlong];
-  module.setFeatures(features.reduce((all, f) => all | (f ?? 0), 0));
+  const features = [F.MutableGlobals, F.SignExt, F.NontrappingFPToInt, F.BulkMemory, F.BulkMemoryOpt, F.SIMD128, F.ReferenceTypes, F.Multivalue, F.CallIndirectOverlong]
+    .reduce((all, f) => all | (f ?? 0), 0);
+  // Given to the reader as well: a function that takes or returns a vector
+  // is in the module's types, which are checked while reading.
+  const module = binaryen.readBinary(wasm, features);
+  module.setFeatures(features);
   // With the answer known, everything only the mirror needs is unreachable.
   const verify = module.getExport('scui_verify');
   if (verify) {

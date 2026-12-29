@@ -253,6 +253,77 @@ fn control_with<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + 
     cx.ops.push(handler)
 }
 
+/// Below this many, sorting by insertion costs less than counting.
+const SORT_FEW: u64 = 48
+/// From this many on, a pass of `sort_queue` looks at 11 bits of the order
+/// rather than 8: fewer passes, for a longer table of counts to clear.
+const SORT_MANY: u64 = 2048
+
+/// Put the queue in the order its effects were created in. It can be long:
+/// every box that changes in a frame of the grid is in it, tens of thousands
+/// of them. So it is sorted by counting rather than by comparing: a pass for
+/// every 8 or 11 bits in which the entries differ, which is two passes for
+/// the grid. Only the high half of an entry is looked at, and no two have
+/// the same one.
+pub fn Cx.sort_queue<M, P>(mut cx: Cx<M, P>, mut queue: Vec<u64>) {
+    let n = queue.len()
+    if n < SORT_FEW {
+        for i in 1..n {
+            let q = queue[i]
+            let at = i
+            while at > 0 && queue[at - 1] > q {
+                queue[at] = queue[at - 1]
+                at -= 1
+            }
+            queue[at] = q
+        }
+        return
+    }
+    let low = queue[0] >> 32
+    let high = low
+    for i in 1..n {
+        let seq = queue[i] >> 32
+        if seq < low { low = seq }
+        if seq > high { high = seq }
+    }
+    let span = high - low
+    let bits: u64 = if n < SORT_MANY { 8 } else { 11 }
+    let size: u64 = 1 << bits
+    let from = std.mem.take(mut queue)
+    let to = std.mem.take(mut cx.sort_spare)
+    let counts = std.mem.take(mut cx.sort_counts)
+    while to.len() < n { to.push(0) }
+    while counts.len() < size { counts.push(0) }
+    let shift: u64 = 0
+    while shift < 32 && (span >> shift) != 0 {
+        for i in 0..size { counts[i] = 0 }
+        for i in 0..n {
+            counts[(((from[i] >> 32) - low) >> shift) & (size - 1)] += 1
+        }
+        let at: u32 = 0
+        for i in 0..size {
+            let count = counts[i]
+            counts[i] = at
+            at += count
+        }
+        for i in 0..n {
+            let q = from[i]
+            let digit = (((q >> 32) - low) >> shift) & (size - 1)
+            to[counts[digit]] = q
+            counts[digit] += 1
+        }
+        let swapped = move from
+        from = move to
+        to = move swapped
+        shift += bits
+    }
+    // The spare one may be the longer of the two: it keeps what it has.
+    from.truncate(n)
+    queue = move from
+    cx.sort_spare = move to
+    cx.sort_counts = move counts
+}
+
 /// Run queued effects until none are left.
 pub fn flush<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>) {
     let rounds: u32 = 0
@@ -262,20 +333,24 @@ pub fn flush<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std
         rounds += 1
         // Effects keep triggering each other.
         assert rounds < 1000
-        // Owners first: re-running one disposes the effects it owns.
+        // Owners first: re-running one disposes the effects it owns. An
+        // entry is the node's place in the order of creation and then its
+        // id, so the numbers themselves are in that order.
         let sorted = true
         for i in 1..queue.len() {
-            if queue[i].seq < queue[i - 1].seq {
+            if queue[i] < queue[i - 1] {
                 sorted = false
                 break
             }
         }
-        if !sorted {
-            queue.sort_by { a, b => a.seq.cmp(b.seq) }
-        }
+        if !sorted { cx.sort_queue(mut queue) }
         for i in 0..queue.len() {
             let q = queue[i]
-            if cx.alive(q.id, q.version) { refresh(mut m, mut cx, q.id) }
+            let id = (q & 0xFFFF_FFFF).to_u32()
+            // A node that went away since, or whose place another has now,
+            // does not have this number.
+            let n = cx.nodes[id]
+            if n.kind != K_FREE && n.seq == (q >> 32).to_u32() { refresh(mut m, mut cx, id) }
         }
         queue.clear()
         if cx.queue.is_empty() { cx.queue = queue } // keep the allocation

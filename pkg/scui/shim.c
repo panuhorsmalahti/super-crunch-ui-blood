@@ -158,7 +158,19 @@ typedef struct {
 static Name *names;
 static uint32_t names_capacity, names_count;
 
+// The names asked for last, by length and first and last letter: a loop
+// that draws asks for the same few, many thousands of times.
+static const uint8_t *recent[32];
+static uint32_t recent_len[32];
+
 static const uint8_t *intern(const uint8_t *text, size_t len) {
+    uint32_t slot = len ? ((uint32_t)len ^ text[0] ^ (uint32_t)text[len - 1] << 2) & 31 : 0;
+    const uint8_t *known = recent[slot];
+    if (known && recent_len[slot] == len) {
+        size_t i = 0;
+        while (i < len && known[i] == text[i]) i++;
+        if (i == len) return known;
+    }
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < len; i++) hash = (hash ^ text[i]) * 16777619u;
     if (names_count * 2 >= names_capacity) {
@@ -180,7 +192,11 @@ static const uint8_t *intern(const uint8_t *text, size_t len) {
         if (names[at].hash != hash || names[at].len != len) continue;
         size_t i = 0;
         while (i < len && names[at].text[i] == text[i]) i++;
-        if (i == len) return names[at].text;
+        if (i == len) {
+            recent[slot] = names[at].text;
+            recent_len[slot] = (uint32_t)len;
+            return names[at].text;
+        }
     }
     uint8_t *copy = blood_alloc(len ? len : 1, 1);
     for (size_t i = 0; i < len; i++) copy[i] = text[i];
@@ -188,6 +204,8 @@ static const uint8_t *intern(const uint8_t *text, size_t len) {
     names[at].len = (uint32_t)len;
     names[at].hash = hash;
     names_count++;
+    recent[slot] = copy;
+    recent_len[slot] = (uint32_t)len;
     return copy;
 }
 
