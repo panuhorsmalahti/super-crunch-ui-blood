@@ -2,47 +2,50 @@
 // Blood has no macros, and an export cannot be generic.
 namespace board
 
+/// The key of the box the app's state is in between calls.
+const STATE: std.hot.BoxKey<scui.State<Model, Msg, Part>> = scui.key<Model, Msg, Part>()
+
 @export("ww_start")
 pub fn ww_start() {
     provide { scui.Sys } {
         let cx: scui.Cx<Msg, Part> = scui.Cx.new()
         let m = init(mut cx)
-        scui.start(move m, move cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.start(STATE, move m, move cx) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
     }
 }
 
 @export("ww_dispatch")
 pub fn ww_dispatch() -> u32 {
     provide { scui.Sys } {
-        scui.dispatch<Model, Msg, Part> { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.dispatch(STATE) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
     }
 }
 
 @export("ww_timer")
 pub fn ww_timer(id: u32) {
     provide { scui.Sys } {
-        scui.timer<Model, Msg, Part>(id) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.timer(STATE, id) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
     }
 }
 
 @export("ww_after_update")
 pub fn ww_after_update() {
     provide { scui.Sys } {
-        scui.after_update<Model, Msg, Part> { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.after_update(STATE) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
     }
 }
 
 @export("ww_callback")
 pub fn ww_callback(id: u32, args: u32, count: u32) -> u32 {
     provide { scui.Sys } {
-        scui.callback<Model, Msg, Part>(id, args, count) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
+        scui.callback(STATE, id, args, count) { mut m, mut cx, move msg => update(mut m, mut cx, move msg) }
     }
 }
 
 @export("ww_mirror")
 pub fn ww_mirror() -> u32 {
     provide { scui.Sys } {
-        scui.mirror<Model, Msg, Part>()
+        scui.mirror(STATE)
     }
 }
 

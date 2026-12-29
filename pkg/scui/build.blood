@@ -5,13 +5,15 @@
 // `scui.end(mut m, mut cx)`. The first time a view is built, the calls that
 // describe structure are recorded as a template, which JS from then on clones
 // in one go; after that they do nothing at all. The calls that bind something
-// (a listener, a class that depends on state, a `{hole}`) run every time, and
-// find their node by counting: bound nodes get ids `base`, `base + 1`, ... in
-// document order.
+// (a listener, a class that depends on state, a `{hole}`) run every time.
+// Bound nodes get ids `base`, `base + 1`, ... in document order, and which
+// node each binding call means is worked out while the template is recorded,
+// by keeping track of the open elements. It is written down with the
+// template, so that later instances only read it.
 //
 // So a view function must make the same calls in the same order every time,
-// and bind an element before it opens the element's children. Both are checked
-// while the template is recorded and when a view ends.
+// and bind an element before it opens the element's children. The second is
+// checked while the template is recorded, the first when a view ends.
 namespace scui
 
 pub const TARGET_ATTR: u8 = 0
@@ -71,7 +73,7 @@ fn Cx.begin<M, P>(mut cx: Cx<M, P>, t: u32, fragment: bool) {
         cx.templates.push(Template {})
     }
     cx.builders.push(cx.b)
-    let b = Builder { active: true, fragment, tpl: t, els: cx.els.len().to_u32() }
+    let b = Builder { active: true, fragment, tpl: t }
     if cx.templates[t].defined {
         let bound = cx.templates[t].bound
         b.base = if cx.templates[t].free.try_pop() is .Some(base) {
@@ -81,6 +83,7 @@ fn Cx.begin<M, P>(mut cx: Cx<M, P>, t: u32, fragment: bool) {
             cx.next_node += bound
             base
         }
+        b.at = cx.templates[t].stream_at
         cx.ops.push(OP_CLONE)
         cx.ops.push(t)
         cx.ops.push(b.base)
@@ -94,12 +97,12 @@ fn Cx.begin<M, P>(mut cx: Cx<M, P>, t: u32, fragment: bool) {
         b.d_words = cx.def_words.len().to_u32()
         b.d_text = cx.def_text.len().to_u32()
         b.d_els = cx.def_els.len().to_u32()
+        b.d_stream = cx.def_stream.len().to_u32()
         b.d_fix_ops = cx.fix_ops.len().to_u32()
         b.d_fix_binds = cx.fix_binds.len().to_u32()
         b.d_fix_contents = cx.fix_contents.len().to_u32()
         b.d_fix_refs = cx.fix_refs.len().to_u32()
     }
-    b.block = cx.create(K_BLOCK, CLEAN, t, b.base)
     cx.b = b
     if fragment {
         if b.defining {
@@ -116,24 +119,25 @@ fn Cx.begin<M, P>(mut cx: Cx<M, P>, t: u32, fragment: bool) {
 pub fn Cx.finish_view<M, P>(mut cx: Cx<M, P>) -> View {
     let b = cx.b
     assert b.active
-    assert cx.els.len() == b.els
-    let last = b.base + b.next
-    if b.fragment {
-        cx.b.next += 1
-        if b.defining {
+    let bound = if b.defining {
+        // Every element that was opened is closed.
+        assert b.depth == 0
+        if b.fragment {
+            cx.b.next += 1
             cx.def_words.push(TMPL_HOLE)
             cx.def_words.push(TMPL_CLOSE)
         }
-    }
-    if b.defining {
+        let bound = cx.b.next
         cx.finish_template()
+        bound
     } else {
         // Built differently than when its template was recorded.
-        assert cx.b.next == cx.templates[b.tpl].bound
+        assert b.at == cx.templates[b.tpl].stream_end
+        cx.templates[b.tpl].bound
     }
     let base = cx.b.base
     if b.fragment {
-        View { fragment: base, first: base + 1, last: base + (last - b.base) }
+        View { fragment: base, first: base + 1, last: base + bound - 1 }
     } else {
         View { fragment: NIL, first: base, last: base }
     }
@@ -192,7 +196,6 @@ fn Cx.finish_template<M, P>(mut cx: Cx<M, P>) {
     }
     cx.fix_refs.truncate(b.d_fix_refs.to_u64())
     if cx.focus_node >= b.base && cx.focus_node < b.base + PROVISIONAL_SPAN { cx.focus_node -= shift }
-    if cx.alive(b.block, cx.nodes[b.block].version) { cx.nodes[b.block].b = base }
 
     // DEF_TEMPLATE, template, word count, words..., CLONE, template, base.
     let words = cx.def_words.len().to_u32() - b.d_words
@@ -232,6 +235,15 @@ fn Cx.finish_template<M, P>(mut cx: Cx<M, P>) {
         cx.def_text.truncate(b.d_text.to_u64())
     }
 
+    cx.templates[t].stream_at = cx.stream.len().to_u32()
+    let i = b.d_stream
+    while i < cx.def_stream.len() {
+        cx.stream.push(cx.def_stream[i])
+        i += 1
+    }
+    cx.templates[t].stream_end = cx.stream.len().to_u32()
+    cx.def_stream.truncate(b.d_stream.to_u64())
+
     cx.templates[t].defined = true
     cx.templates[t].bound = bound
     cx.b.base = base
@@ -242,15 +254,23 @@ fn Cx.finish_template<M, P>(mut cx: Cx<M, P>) {
 
 /// Open an element. Its static attributes come next, then what is bound to
 /// it, then its children, then `close`.
+@inline(always)
 pub fn Cx.open<M, P>(mut cx: Cx<M, P>, tag: str) {
     if cx.b.defining { cx.def_open(tag) }
-    if cx.b.next == 0 {
-        // The root of a view is always bound: it is what gets inserted.
-        cx.els.push(cx.b.base)
-        cx.b.next = 1
-    } else {
-        cx.els.push(NIL)
-    }
+}
+
+/// The innermost open element has the node id `id`.
+fn Cx.bind_open<M, P>(mut cx: Cx<M, P>, id: u32) {
+    cx.els.push(cx.b.bound)
+    cx.els.push(id)
+    cx.b.bound = cx.b.depth
+}
+
+/// The innermost open element, which has a node id, is closed.
+fn Cx.bind_close<M, P>(mut cx: Cx<M, P>) {
+    let n = cx.els.len()
+    cx.b.bound = cx.els[n - 2]
+    cx.els.truncate(n - 2)
 }
 
 fn Cx.def_open<M, P>(mut cx: Cx<M, P>, tag: str) {
@@ -261,6 +281,12 @@ fn Cx.def_open<M, P>(mut cx: Cx<M, P>, tag: str) {
     cx.def_str(tag)
     let root = cx.b.next == 0
     cx.def_els.push(DefEl { child_ns: if tag == "foreignObject" { 0 } else { ns }, bind_pending: root })
+    cx.b.depth += 1
+    if root {
+        // The root of a view is always bound: it is what gets inserted.
+        cx.b.next = 1
+        cx.bind_open(cx.b.base)
+    }
 }
 
 /// A child of the innermost open element starts: what the element itself
@@ -283,8 +309,12 @@ fn Cx.def_str<M, P>(mut cx: Cx<M, P>, s: str) {
 }
 
 /// A static attribute of the open element.
+@inline(always)
 pub fn Cx.attr<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
-    if !cx.b.defining { return }
+    if cx.b.defining { cx.def_attr(name, value) }
+}
+
+fn Cx.def_attr<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
     let top = cx.def_els.len() - 1
     // Attributes come before children.
     assert cx.def_els[top].children == 0
@@ -300,16 +330,20 @@ pub fn Cx.attr<M, P>(mut cx: Cx<M, P>, name: str, value: str) {
 }
 
 /// Static text.
+@inline(always)
 pub fn Cx.text<M, P>(mut cx: Cx<M, P>, text: str) {
-    if !cx.b.defining { return }
+    if cx.b.defining { cx.def_text(text) }
+}
+
+fn Cx.def_text<M, P>(mut cx: Cx<M, P>, text: str) {
     let _ = cx.def_child()
     cx.def_words.push(TMPL_TEXT)
     cx.def_str(text)
 }
 
+@inline(always)
 pub fn Cx.close<M, P>(mut cx: Cx<M, P>) {
     if cx.b.defining { cx.def_close() }
-    cx.els.truncate(cx.els.len() - 1)
 }
 
 fn Cx.def_close<M, P>(mut cx: Cx<M, P>) {
@@ -324,29 +358,42 @@ fn Cx.def_close<M, P>(mut cx: Cx<M, P>) {
     if only_class {
         let named = cx.def_els[top].class_named
         let bind = cx.def_els[top].class_bind
-        cx.templates[t].named[named].target = TARGET_ONLY_CLASS
+        cx.def_stream[named + 1] = (cx.def_stream[named + 1] & ~0xFF) | TARGET_ONLY_CLASS.to_u32()
         if bind != NIL { cx.binds[bind].target = TARGET_ONLY_CLASS }
     }
     cx.def_els.truncate(top)
     cx.def_words.push(TMPL_CLOSE)
+    if cx.b.bound == cx.b.depth { cx.bind_close() }
+    // Traps if nothing is open.
+    cx.b.depth -= 1
 }
 
 /// The id of the innermost open element, which becomes a bound node if it is
 /// not one yet.
 pub fn Cx.node<M, P>(mut cx: Cx<M, P>) -> u32 {
-    let top = cx.els.len() - 1
-    let id = cx.els[top]
-    if id != NIL { return id }
-    let id = cx.b.base + cx.b.next
-    cx.b.next += 1
-    cx.els[top] = id
-    if cx.b.defining {
+    if cx.b.defining { return cx.def_node() }
+    let at = cx.b.at
+    cx.b.at = at + 1
+    cx.b.base + cx.stream[at]
+}
+
+fn Cx.def_node<M, P>(mut cx: Cx<M, P>) -> u32 {
+    let id = if cx.b.bound == cx.b.depth {
+        cx.els[cx.els.len() - 1]
+    } else {
+        // An element has to be open.
+        assert cx.b.depth > 0
+        let id = cx.b.base + cx.b.next
+        cx.b.next += 1
+        cx.bind_open(id)
         let el = cx.def_els.len() - 1
         // An element is bound before its children are opened: node ids are
         // handed out in document order. Call `cx.bound()` after its attributes.
         assert cx.def_els[el].children == 0
         cx.def_els[el].bind_pending = true
+        id
     }
+    cx.def_stream.push(id - cx.b.base)
     id
 }
 
@@ -360,36 +407,50 @@ pub fn Cx.bound<M, P>(mut cx: Cx<M, P>) {
 /// Views that are finished from here on, until the next call that describes
 /// structure, are inserted before it.
 pub fn Cx.hole<M, P>(mut cx: Cx<M, P>) -> u32 {
-    if cx.b.defining {
-        let _ = cx.def_child()
-        let t = cx.b.tpl
-        cx.templates[t].only.push(false)
-        if cx.def_els.len() > cx.b.d_els {
-            let top = cx.def_els.len() - 1
-            cx.def_els[top].hole = cx.b.holes
-        }
-        cx.def_words.push(TMPL_HOLE)
+    let id = if cx.b.defining {
+        cx.def_hole()
+    } else {
+        let at = cx.b.at
+        cx.b.at = at + 1
+        cx.b.base + cx.stream[at]
     }
-    let id = cx.b.base + cx.b.next
-    cx.b.next += 1
     cx.b.hole = id
     cx.b.hole_index = cx.b.holes
     cx.b.holes += 1
     id
 }
 
+fn Cx.def_hole<M, P>(mut cx: Cx<M, P>) -> u32 {
+    let _ = cx.def_child()
+    let t = cx.b.tpl
+    cx.templates[t].only.push(false)
+    if cx.def_els.len() > cx.b.d_els {
+        let top = cx.def_els.len() - 1
+        cx.def_els[top].hole = cx.b.holes
+    }
+    cx.def_words.push(TMPL_HOLE)
+    let offset = cx.b.next
+    cx.b.next += 1
+    cx.def_stream.push(offset)
+    cx.b.base + offset
+}
+
 /// What a named call refers to: recorded with the template, then read back.
 fn Cx.named<M, P>(mut cx: Cx<M, P>, name: str, target: u8) -> Named {
-    let k = cx.b.named
-    cx.b.named += 1
-    let t = cx.b.tpl
-    if !cx.b.defining { return cx.templates[t].named[k] }
+    if cx.b.defining { return cx.def_named(name, target) }
+    let at = cx.b.at
+    cx.b.at = at + 2
+    let packed = cx.stream[at + 1]
+    Named { name: cx.stream[at], target: (packed & 0xFF).to_u8(), preset: (packed & 0x100) != 0 }
+}
+
+fn Cx.def_named<M, P>(mut cx: Cx<M, P>, name: str, target: u8) -> Named {
     let id = cx.name(name)
     let top = cx.def_els.len() - 1
     let target = if target == TARGET_ATTR && name.starts_with("aria-") { TARGET_ARIA } else { target }
     let preset = if target == TARGET_CLASS {
         cx.def_els[top].class_binds += 1
-        cx.def_els[top].class_named = k
+        cx.def_els[top].class_named = cx.def_stream.len().to_u32()
         cx.def_els[top].class_bind = NIL
         has_class(cx.def_els[top].static_class, name)
     } else if target == TARGET_STYLE {
@@ -399,9 +460,9 @@ fn Cx.named<M, P>(mut cx: Cx<M, P>, name: str, target: u8) -> Named {
     }
     if target == TARGET_ATTR && name == "class" { cx.def_els[top].has_class = true }
     if target == TARGET_PROP && name == "className" { cx.def_els[top].prop_class = true }
-    let named = Named { name: id, target, preset }
-    cx.templates[t].named.push(named)
-    named
+    cx.def_stream.push(id)
+    cx.def_stream.push(target.to_u32() | (if preset { 0x100 } else { 0 }))
+    Named { name: id, target, preset }
 }
 
 // ---- values that are set once ---------------------------------------------------------
@@ -596,9 +657,25 @@ pub fn Cx.focus_and_select<M, P>(mut cx: Cx<M, P>, key: u32) {
 
 // ---- listeners and bindings ---------------------------------------------------------------
 
+/// A handler of the view that is being built. Returns what JS sends back
+/// when the event happens: the handler's place and the low bits of its
+/// version.
 fn Cx.add_handler<M, P>(mut cx: Cx<M, P>, msg: u32, edited: u32) -> u32 {
-    let id = cx.create(K_HANDLER, CLEAN, msg, edited)
-    ((cx.nodes[id].version & 0xFF) << SLOT_BITS) | id
+    let owner = if cx.alive(cx.owner, cx.owner_version) { cx.owner } else { NIL }
+    let next = cx.b.handlers
+    let id = if cx.free_handler != NIL {
+        let id = cx.free_handler
+        let version = cx.handlers[id].version
+        cx.free_handler = cx.handlers[id].next
+        cx.handlers[id] = Handler { msg, edited, owner, version, next }
+        id
+    } else {
+        assert cx.handlers.len() < MAX_SLOTS
+        cx.handlers.push(Handler { msg, edited, owner, version: 0, next })
+        cx.handlers.len().to_u32() - 1
+    }
+    cx.b.handlers = id
+    ((cx.handlers[id].version & 0xFF) << SLOT_BITS) | id
 }
 
 /// `on:event`: send `msg` to the app's `update` when the open element, or

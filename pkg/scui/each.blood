@@ -21,12 +21,32 @@ pub fn mix(stamp: u64, value: u64) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Fold text into a stamp.
+/// Fold text into a stamp, eight bytes at a time: a list hashes every one of
+/// its items each time it is looked at.
 @overflow(wrap)
 pub fn mix_text(stamp: u64, text: [u8]) -> u64 {
-    let h = stamp ^ 0xCBF2_9CE4_8422_2325
-    for b in text {
-        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01B3
+    let n = text.len()
+    let h = (stamp ^ 0xCBF2_9CE4_8422_2325) + n
+    let at: u64 = 0
+    while at + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(text, at)) * 0x9E37_79B9_7F4A_7C15
+        h = h ^ (h >> 32)
+        at += 8
+    }
+    if at < n {
+        // What is left: the last eight bytes, some of them for the second
+        // time, or all of a shorter text.
+        let last: u64 = 0
+        if n >= 8 {
+            last = std.bytes.load_u64_le(text, n - 8)
+        } else {
+            while at < n {
+                last = (last << 8) | text[at].to_u64()
+                at += 1
+            }
+        }
+        h = (h ^ last) * 0x9E37_79B9_7F4A_7C15
+        h = h ^ (h >> 32)
     }
     h ^ (h >> 29)
 }
@@ -119,18 +139,44 @@ pub fn each<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.
     }
     let any_kept = false
     if middle > 0 && fresh > 0 {
-        let by_key: Map<u64, u32> = Map.with_capacity(middle)
+        // A table of the old rows, each at the place its key's hash names or
+        // the next free one after it. The keys themselves stay in the rows.
+        let size: u64 = 16
+        while size < middle * 2 {
+            size *= 2
+        }
+        let table = std.mem.take(mut cx.each_table)
+        table.clear()
+        for _ in 0..size {
+            table.push(NIL)
+        }
         for i in 0..middle {
-            by_key.insert(old[start + i].key, i.to_u32())
+            let key = old[start + i].key
+            let at = table_place(key, size)
+            // Of two rows with one key, the later one is found.
+            while table[at] != NIL && old[start + table[at].to_u64()].key != key {
+                at = (at + 1) & (size - 1)
+            }
+            table[at] = i.to_u32()
         }
         for j in 0..fresh {
-            // A key that appears twice gets a second, new row.
-            if by_key.lookup(items[start + j].key) is .Some(i) && !taken[i] {
-                taken[i] = true
-                sources[j] = i
-                any_kept = true
+            let key = items[start + j].key
+            let at = table_place(key, size)
+            while table[at] != NIL {
+                let i = table[at].to_u64()
+                if old[start + i].key == key {
+                    // A key that appears twice gets a second, new row.
+                    if !taken[i] {
+                        taken[i] = true
+                        sources[j] = i.to_u32()
+                        any_kept = true
+                    }
+                    break
+                }
+                at = (at + 1) & (size - 1)
             }
         }
+        cx.each_table = table
     }
 
     // Whatever was not matched is gone from the list.
@@ -153,17 +199,18 @@ pub fn each<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.
     for i in 0..start {
         rows.push(old[i])
     }
+    // The views of rows are not children of a view. Each `build` leaves the
+    // builder as it found it.
+    cx.builders.push(cx.b)
+    cx.b = Builder {}
     if !any_kept {
         for j in 0..fresh {
             let index = start + j
             let node = cx.create_in(slot, K_ROW, CLEAN, index.to_u32(), 0)
             let version = cx.nodes[node].version
             let outer = cx.enter(node, version, NIL)
-            cx.builders.push(cx.b)
-            cx.b = Builder {}
             let mark = cx.result.len()
             build(mut m, mut cx, index)
-            cx.b = cx.builders.pop() ?? Builder {}
             cx.leave(outer)
             // A row is exactly one view.
             assert cx.result.len() == mark + 1
@@ -198,11 +245,8 @@ pub fn each<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.
                 let node = cx.create_in(slot, K_ROW, CLEAN, index.to_u32(), 0)
                 let version = cx.nodes[node].version
                 let outer = cx.enter(node, version, NIL)
-                cx.builders.push(cx.b)
-                cx.b = Builder {}
                 let mark = cx.result.len()
                 build(mut m, mut cx, index)
-                cx.b = cx.builders.pop() ?? Builder {}
                 cx.leave(outer)
                 assert cx.result.len() == mark + 1
                 let view = cx.result[mark]
@@ -213,6 +257,7 @@ pub fn each<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.
             }
         }
     }
+    cx.b = cx.builders.pop() ?? Builder {}
     for i in old_end..old_len {
         rows.push(old[i])
     }
@@ -240,9 +285,11 @@ fn longest_increasing(values: Vec<u32>) -> Vec<bool> {
     for i in 0..n {
         let v = values[i]
         if v == NIL { continue }
-        // The first tail whose value is not below `v`.
+        // The first tail whose value is not below `v`. Mostly there is none:
+        // rows keep their order more often than not.
         let low: u64 = 0
         let high = tails.len()
+        if high > 0 && values[tails[high - 1]] < v { low = high }
         while low < high {
             let mid = (low + high) / 2
             if values[tails[mid]] < v { low = mid + 1 } else { high = mid }

@@ -18,15 +18,22 @@ pub trait App<M, P> {
 /// it where it belongs.
 pub fn end<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>) {
     let first = cx.b.first
+    let handlers = cx.b.handlers
+    let tpl = cx.b.tpl
     let view = cx.finish_view()
+    let base = cx.b.base
     cx.b = cx.builders.pop() ?? Builder {}
-    // One effect for all of a view's bindings: creating a view takes one
-    // reactive node, not one per binding.
-    if first != NIL {
-        let id = cx.create(K_VIEW, DIRTY, first, 0)
-        refresh(mut m, mut cx, id)
-    }
+    // Whoever the view was built for went away while it was built.
+    let orphan = cx.owner != NIL && !cx.alive(cx.owner, cx.owner_version)
+    // One node for the view, and one effect for all of its bindings.
+    let id = cx.create(K_VIEW, if first == NIL { CLEAN } else { DIRTY }, first, base)
+    let version = cx.nodes[id].version
+    cx.nodes[id].c = tpl
+    cx.nodes[id].d = handlers
+    if first != NIL { refresh(mut m, mut cx, id) }
     cx.place_view(view)
+    // Nobody is left to take it down later.
+    if orphan { cx.dispose(id, version) }
 }
 
 /// Bring a memo or effect up to date.
@@ -236,7 +243,7 @@ fn control_with<A: App<M, P> + std.Storable, M: std.Storable, P: std.Storable + 
     let bind = Bind { node, name: n.name, target: TARGET_PROP, preset: true, edited, next: NIL }
     let i = cx.keep_bind(bind, move part)
     if node >= PROVISIONAL { cx.fix_binds.push(i) }
-    let id = cx.create(K_VIEW, DIRTY, i, 0)
+    let id = cx.create(K_VIEW, DIRTY, i, NIL)
     refresh(mut m, mut cx, id)
     let e = cx.named(event, TARGET_EVENT)
     let handler = cx.add_handler(msg, edited)

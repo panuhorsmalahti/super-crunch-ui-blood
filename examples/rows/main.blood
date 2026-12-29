@@ -63,7 +63,14 @@ fn make(mut m: Model, count: u64) -> Vec<Row> {
         let adjective = pick(mut m, 25)
         let color = pick(mut m, 11)
         let noun = pick(mut m, 13)
-        rows.push(Row { id, label: "${ADJECTIVES[adjective]} ${COLORS[color]} ${NOUNS[noun]}" })
+        // Room for all of it at once, as `join` in the Rust version has.
+        let label = std.text.with_capacity(ADJECTIVES[adjective].len() + COLORS[color].len() + NOUNS[noun].len() + 2)
+        label.push(ADJECTIVES[adjective])
+        label.push(" ")
+        label.push(COLORS[color])
+        label.push(" ")
+        label.push(NOUNS[noun])
+        rows.push(Row { id, label })
     }
     rows
 }

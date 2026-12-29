@@ -74,6 +74,12 @@ static uint64_t state;
 uint64_t scui_state_get(void) { return state; }
 void scui_state_set(uint64_t handle) { state = handle; }
 
+// A handle to a second box, which holds the state for the time of a call
+// into JS that JS may answer by calling the app.
+static uint64_t park;
+uint64_t scui_park_get(void) { return park; }
+void scui_park_set(uint64_t handle) { park = handle; }
+
 // ---- the batch --------------------------------------------------------------
 
 // Ops address, ops length in words, strings address, strings length in bytes,

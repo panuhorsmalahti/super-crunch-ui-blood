@@ -214,9 +214,35 @@ pub fn Cx.selector<M, P>(mut cx: Cx<M, P>) -> Selector {
     Selector { index: cx.selectors.len().to_u32() - 1 }
 }
 
+/// The flag of `key`, or NIL.
+fn Cx.selector_find<M, P>(cx: Cx<M, P>, s: u32, key: u64) -> u32 {
+    let size = cx.selectors[s].flags.len()
+    if size == 0 { return NIL }
+    let low = (key & 0xFFFF_FFFF).to_u32()
+    let high = (key >> 32).to_u32()
+    let at = table_place(key, size)
+    loop {
+        let flag = cx.selectors[s].flags[at]
+        if flag == NIL || (cx.nodes[flag].b == low && cx.nodes[flag].c == high) { return flag }
+        at = (at + 1) & (size - 1)
+    }
+}
+
+/// Put `flag` in the table, whose key is not there yet. There has to be room.
+fn Cx.selector_add<M, P>(mut cx: Cx<M, P>, s: u32, flag: u32) {
+    let key = cx.nodes[flag].b.to_u64() | (cx.nodes[flag].c.to_u64() << 32)
+    let size = cx.selectors[s].flags.len()
+    let at = table_place(key, size)
+    while cx.selectors[s].flags[at] != NIL {
+        at = (at + 1) & (size - 1)
+    }
+    cx.selectors[s].flags[at] = flag
+    cx.selectors[s].used += 1
+}
+
 fn Cx.selector_flag<M, P>(mut cx: Cx<M, P>, s: u32, key: u64, value: bool) {
-    let flag = cx.selectors[s].entries.lookup(key) ?? NIL
-    if flag == NIL || cx.nodes[flag].kind != K_FLAG { return }
+    let flag = cx.selector_find(s, key)
+    if flag == NIL { return }
     let now: u32 = if value { 1 } else { 0 }
     if cx.nodes[flag].a != now {
         cx.nodes[flag].a = now
@@ -249,35 +275,51 @@ pub fn Selector.clear<M, P>(s: Selector, mut cx: Cx<M, P>) {
 /// Whether `key` is selected. Subscribes to changes for this key only.
 pub fn Selector.is<M, P>(s: Selector, mut cx: Cx<M, P>, key: u64) -> bool {
     let i = s.index
-    let known = cx.selectors[i].entries.lookup(key) ?? NIL
+    let known = cx.selector_find(i, key)
     let flag = if known != NIL {
         known
     } else {
-        if cx.selectors[i].entries.len() >= cx.selectors[i].sweep_at { cx.selector_sweep(i) }
+        if cx.selectors[i].used >= cx.selectors[i].sweep_at || cx.selectors[i].flags.is_empty() { cx.selector_sweep(i) }
         let on: u32 = if cx.selectors[i].has_current && cx.selectors[i].current == key { 1 } else { 0 }
-        let flag = cx.create_in(cx.selectors[i].scope, K_FLAG, CLEAN, on, 0)
-        cx.selectors[i].entries.insert(key, flag)
+        let flag = cx.create_in(cx.selectors[i].scope, K_FLAG, CLEAN, on, (key & 0xFFFF_FFFF).to_u32())
+        cx.nodes[flag].c = (key >> 32).to_u32()
+        cx.selector_add(i, flag)
         flag
     }
     cx.track(flag)
     cx.nodes[flag].a != 0
 }
 
-/// Drop the flags that nothing reads any more.
+/// Drop the flags that nothing reads any more, and make room for twice as
+/// many as are left.
 fn Cx.selector_sweep<M, P>(mut cx: Cx<M, P>, s: u32) {
-    let entries = std.mem.take(mut cx.selectors[s].entries)
-    let kept: Map<u64, u32> = Map.new()
-    for pair in move entries.into_entries() {
-        let flag = pair.1
+    let flags = std.mem.take(mut cx.selectors[s].flags)
+    let kept: u64 = 0
+    for i in 0..flags.len() {
+        let flag = flags[i]
+        if flag == NIL { continue }
         if cx.nodes[flag].sub != NIL {
-            kept.insert(pair.0, flag)
+            kept += 1
         } else {
-            cx.dispose(flag, cx.nodes[flag].version)
+            cx.free_leaf(flag)
+            flags[i] = NIL
         }
     }
-    let size = kept.len() * 2
-    cx.selectors[s].sweep_at = if size > 64 { size } else { 64 }
-    cx.selectors[s].entries = kept
+    let most = if kept * 2 > 64 { kept * 2 } else { 64 }
+    let size: u64 = 128
+    while size < most * 2 {
+        size *= 2
+    }
+    let table: Vec<u32> = Vec.with_capacity(size)
+    for _ in 0..size {
+        table.push(NIL)
+    }
+    cx.selectors[s].sweep_at = most
+    cx.selectors[s].flags = table
+    cx.selectors[s].used = 0
+    for flag in flags {
+        if flag != NIL { cx.selector_add(s, flag) }
+    }
 }
 
 // ---- timers and the like ------------------------------------------------------------------

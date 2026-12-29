@@ -610,18 +610,23 @@ pub fn invoke<A: scui.App<M, P> + std.Default + std.Storable, M: std.Storable + 
         queue_call(mut cx, op, target, name)
         return .Undefined
     }
-    let handle = scui.Sys.state_get()
     let threw: u32 = 0
-    if handle == 0 {
+    if scui.Sys.state_get() == 0 {
         threw = scui.Sys.invoke(op, target.id, name)
     } else {
         // JS may call wasm again before it returns. Leave the state where
         // that call looks for it, and take it back afterwards.
         cx.depth += 1
         let parked = scui.State { m: std.mem.take(mut m), cx: std.mem.replace(mut cx, scui.Cx.new()) }
-        std.hot.box_put<scui.State<A, M, P>>(handle, move parked)
+        let park = scui.Sys.park_get()
+        if park == 0 {
+            park = std.hot.box_new<scui.State<A, M, P>>(move parked)
+            scui.Sys.park_set(park)
+        } else {
+            std.hot.box_put<scui.State<A, M, P>>(park, move parked)
+        }
         threw = scui.Sys.invoke(op, target.id, name)
-        let back = std.hot.box_take<scui.State<A, M, P>>(handle)
+        let back = std.hot.box_take<scui.State<A, M, P>>(park)
         m = back.m
         cx = back.cx
         cx.depth -= 1

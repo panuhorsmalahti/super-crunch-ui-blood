@@ -10,7 +10,7 @@ pub fn Cx.put<M, P>(mut cx: Cx<M, P>, text: str) {
     let i = cx.cur_bind
     let b = cx.binds[i]
     if b.edited == NIL {
-        if cx.bind_last[i] is .Str(old) && old == text { return }
+        if cx.bind_last[i] is .Str(old) && std.bytes.eq(old, text) { return }
         cx.bind_last[i] = Val.Str(text.clone())
     } else {
         cx.track(b.edited)

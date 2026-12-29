@@ -102,33 +102,43 @@ test "tasks move within and between columns" {
 // What the Rust version (`examples/board/src/model.rs` in the history of this
 // repository) gives for the same seed: the port makes the same changes, and
 // asks for random numbers in the same order.
+/// The hash that the expected values below were made with.
+@overflow(wrap)
+fn fnv(text: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in text {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01B3
+    }
+    h ^ (h >> 29)
+}
+
 test "random changes are the ones the Rust version makes" {
     let board = Board.sample()
-    assert scui.mix_text(0, dump(board)) == 3673443465191550437
+    assert fnv(dump(board)) == 3673443465191550437
     let seed: u32 = 0x9E37_79B9
     for _ in 0..10 {
         board.random_change(mut seed)
     }
     assert board.tasks.len() == 7 && board.totals() == (6, 12)
-    assert scui.mix_text(0, dump(board)) == 4609670680248773799
+    assert fnv(dump(board)) == 4609670680248773799
     assert next(mut seed) == 1435446654
     for _ in 0..90 {
         board.random_change(mut seed)
     }
     assert board.tasks.len() == 14 && board.totals() == (3, 21)
-    assert scui.mix_text(0, dump(board)) == 923387384017161118
+    assert fnv(dump(board)) == 923387384017161118
     assert next(mut seed) == 3125635990
     for _ in 0..900 {
         board.random_change(mut seed)
     }
     assert board.tasks.len() == 22 && board.totals() == (11, 30)
-    assert scui.mix_text(0, dump(board)) == 6850648170946665278
+    assert fnv(dump(board)) == 6850648170946665278
     assert next(mut seed) == 3387612502
     for _ in 0..9000 {
         board.random_change(mut seed)
     }
     assert board.tasks.len() == 4 && board.totals() == (1, 5)
-    assert scui.mix_text(0, dump(board)) == 321913316761707949
+    assert fnv(dump(board)) == 321913316761707949
     assert next(mut seed) == 2719376578
     assert dump(board).starts_with("1958|3|Renamed 781|1|ui,data,docs|1969:Step 517:1;1977:Step 994:0;\n1978|2|Task 784 <&> é🎉|0|ui,data|\n")
 }

@@ -1,9 +1,13 @@
 // Reactive graph, ownership tree and op batch.
 //
-// Everything with a lifetime (signals, memos, effects, event handlers, cloned
-// template blocks, timers) is a node in one slab, linked to its owner through
-// an intrusive list. Dependency edges live in a second slab. In steady state,
-// updates allocate nothing here.
+// Everything with a lifetime (signals, memos, effects, views, timers) is a
+// node in one slab, linked to its owner through an intrusive list. Dependency
+// edges live in a second slab. In steady state, updates allocate nothing here.
+//
+// A view is one node, whatever it holds: the nodes its template was cloned
+// into, its bindings and its event handlers hang off it as lists, and go when
+// it goes. A table of ten thousand rows is ten thousand views, so what one
+// costs is what the table costs.
 //
 // Blood stores no closures, so a node that has something to run holds a value
 // of the app's instead: a part (`P`) for what is evaluated, a message (`M`)
@@ -20,7 +24,8 @@ pub const MAX_SLOTS: u32 = 4_194_304
 pub const K_FREE: u8 = 0
 /// An owner that is disposed by hand.
 pub const K_SCOPE: u8 = 1
-/// A signal that holds a `bool`, in `a`.
+/// A signal that holds a `bool`, in `a`. One of a selector also holds its
+/// key, in `b` and `c`.
 pub const K_FLAG: u8 = 2
 /// Something that can be subscribed to. The value lives in the model.
 pub const K_SIGNAL: u8 = 3
@@ -28,19 +33,18 @@ pub const K_SIGNAL: u8 = 3
 pub const K_MEMO: u8 = 4
 /// `a`: part.
 pub const K_EFFECT: u8 = 5
-/// The bindings of one view. `a`: the first of them.
+/// A view: a cloned template with its bindings and event handlers. `a`: the
+/// first binding, `b`: the base node id, `c`: the template, `d`: the first
+/// handler; each NIL if there is none. The value of a form control is a view
+/// of its own, with one binding and nothing else.
 pub const K_VIEW: u8 = 6
 /// A `{hole}` whose contents are built again when what they read changes.
 /// `a`: part, `b`: contents.
 pub const K_SLOT: u8 = 7
-/// `a`: message or NIL, `b`: a signal to notify afterwards, or NIL.
-pub const K_HANDLER: u8 = 8
 /// `a`: message, `b`: whether it repeats.
 pub const K_TIMER: u8 = 9
 /// `a`: message, delivered when the owner goes away.
 pub const K_CLEANUP: u8 = 10
-/// A cloned template. `a`: template, `b`: base node id.
-pub const K_BLOCK: u8 = 11
 /// A row of a keyed list, and the owner of its view. `a`: its index.
 pub const K_ROW: u8 = 12
 /// A runtime-held value. `a`: index into `atoms`.
@@ -91,6 +95,24 @@ pub struct Node {
     pub run: u32 = 0
     pub a: u32 = 0
     pub b: u32 = 0
+    pub c: u32 = NIL
+    pub d: u32 = NIL
+}
+
+/// What an event on an element leads to.
+@derive(Copy)
+pub struct Handler {
+    /// The message for `update`, or NIL.
+    pub msg: u32
+    /// A signal to notify afterwards, or NIL.
+    pub edited: u32
+    /// Who owns what the message leads to: the owner of the handler's view.
+    pub owner: u32
+    /// Changes when the place is used again, so that an event still on its
+    /// way to a handler that is gone finds nothing.
+    pub version: u32
+    /// The next handler of the same view, or the next free place.
+    pub next: u32
 }
 
 @derive(Copy)
@@ -193,9 +215,9 @@ pub struct Template {
     pub bound: u32 = 0
     /// Base ids of instances that were removed.
     pub free: Vec<u32> = []
-    /// Per call that names an attribute, class, style, property or event, in
-    /// the order a view makes them: what the name is and where it goes.
-    pub named: Vec<Named> = []
+    /// Where in `Cx.stream` the answers to this template's binding calls are.
+    pub stream_at: u32 = 0
+    pub stream_end: u32 = 0
     /// Per hole: whether its parent holds nothing else.
     pub only: Vec<bool> = []
 }
@@ -209,21 +231,28 @@ pub struct Builder {
     pub fragment: bool = false
     pub tpl: u32 = 0
     pub base: u32 = 0
-    pub next: u32 = 0
-    pub named: u32 = 0
+    /// The next answer in `Cx.stream`, once the template is recorded.
+    pub at: u32 = NIL
     pub holes: u32 = 0
-    pub els: u32 = 0
+    /// While the template is recorded: how many nodes are bound so far, how
+    /// many elements are open, and the depth of the innermost open element
+    /// that has a node id, or NIL.
+    pub next: u32 = 0
+    pub depth: u32 = 0
+    pub bound: u32 = NIL
     pub first: u32 = NIL
     pub last: u32 = NIL
     /// Where finished child views go.
     pub hole: u32 = NIL
     pub hole_index: u32 = 0
-    pub block: u32 = NIL
+    /// The handlers made so far, the last one first.
+    pub handlers: u32 = NIL
     pub d_ops: u32 = 0
     pub d_strings: u32 = 0
     pub d_words: u32 = 0
     pub d_text: u32 = 0
     pub d_els: u32 = 0
+    pub d_stream: u32 = 0
     pub d_fix_ops: u32 = 0
     pub d_fix_binds: u32 = 0
     pub d_fix_contents: u32 = 0
@@ -242,7 +271,8 @@ pub struct DefEl {
     pub has_style: bool = false
     pub prop_class: bool = false
     pub class_binds: u32 = 0
-    /// The one `class:` binding, to turn into an `ONLY_CLASS` one.
+    /// The one `class:` binding, to turn into an `ONLY_CLASS` one: where it
+    /// is in `Cx.def_stream`, and its binding.
     pub class_named: u32 = NIL
     pub class_bind: u32 = NIL
 }
@@ -288,9 +318,21 @@ pub struct SelectorState {
     pub scope: u32 = NIL
     pub has_current: bool = false
     pub current: u64 = 0
-    pub entries: Map<u64, u32> = Map.new()
-    /// Sweep unused entries once the map grows past this.
+    /// The flag of each key that was asked about, or NIL where the place is
+    /// free. A flag holds its key (`b` and `c`), and is looked for from the
+    /// place the key's hash names onwards. The table is a power of two in
+    /// size and at most half full.
+    pub flags: Vec<u32> = []
+    pub used: u64 = 0
+    /// Sweep unused entries once there are this many.
     pub sweep_at: u64 = 64
+}
+
+/// Where the search for `key` starts, in a table of `size` places.
+@inline(always)
+@overflow(wrap)
+pub fn table_place(key: u64, size: u64) -> u64 {
+    ((key * 0x9E37_79B9_7F4A_7C15) >> 32) & (size - 1)
 }
 
 pub struct Cx<M, P> {
@@ -329,6 +371,8 @@ pub struct Cx<M, P> {
     pub bind_parts: Vec<P>
     pub bind_last: Vec<Val>
     pub free_bind: u32
+    pub handlers: Vec<Handler>
+    pub free_handler: u32
     pub contents: Vec<Content>
     pub free_contents: Vec<u32>
     pub selectors: Vec<SelectorState>
@@ -337,8 +381,16 @@ pub struct Cx<M, P> {
 
     pub b: Builder
     pub builders: Vec<Builder>
-    /// Node ids of the open elements; NIL for one that is not bound.
+    /// While a template is recorded: the open elements that have a node id,
+    /// innermost last. Two words each: the depth of the one around it, or
+    /// NIL, and the id.
     pub els: Vec<u32>
+    /// What the binding calls of every recorded template resolve to, in the
+    /// order a view makes them: a node as its offset from the view's first,
+    /// a name as its id and then target and preset. Building one more
+    /// instance of a view reads these, and keeps track of nothing.
+    pub stream: Vec<u32>
+    pub def_stream: Vec<u32>
     /// Finished views that nothing has placed yet.
     pub result: Vec<View>
     pub keys: Vec<Key>
@@ -352,6 +404,8 @@ pub struct Cx<M, P> {
     pub fix_refs: Vec<u32>
     /// Node ids that the app asked to keep, by its own keys.
     pub refs: Vec<u32>
+    /// The table a list finds its rows by key in, kept for the next time.
+    pub each_table: Vec<u32>
 
     pub cur_bind: u32
     pub cur_content: u32
@@ -361,6 +415,8 @@ pub struct Cx<M, P> {
     pub after: Vec<After<M>>
     pub commands: Vec<Command>
     pub event: Event
+    /// The handlers on the path of the event, kept for the next one.
+    pub event_handlers: Vec<u32>
     /// Scratch space for numbers on their way to the string heap.
     pub scratch: str
     pub mirror: Mirror
@@ -415,6 +471,8 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
         bind_parts: []
         bind_last: []
         free_bind: NIL
+        handlers: []
+        free_handler: NIL
         contents: []
         free_contents: []
         selectors: []
@@ -423,6 +481,8 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
         b: Builder {}
         builders: []
         els: []
+        stream: []
+        def_stream: []
         result: []
         keys: []
         def_depth: 0
@@ -434,6 +494,7 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
         fix_contents: []
         fix_refs: []
         refs: []
+        each_table: []
         cur_bind: NIL
         cur_content: NIL
         memo_changed: false
@@ -442,6 +503,7 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
         after: []
         commands: []
         event: Event {}
+        event_handlers: []
         scratch: ""
         mirror: Mirror {}
         depth: 0
@@ -459,7 +521,12 @@ pub fn Cx.new<M, P>() -> Cx<M, P> {
 }
 
 /// One unit per code point, plus one for each outside the BMP.
+@inline(always)
 pub fn utf16_len(bytes: [u8]) -> u32 {
+    if std.bytes.is_ascii(bytes) { bytes.len().to_u32() } else { utf16_len_slow(bytes) }
+}
+
+fn utf16_len_slow(bytes: [u8]) -> u32 {
     let n: u32 = 0
     for b in bytes {
         if (b & 0xC0) != 0x80 { n += 1 }
@@ -499,6 +566,16 @@ pub fn Cx.create_in<M, P>(mut cx: Cx<M, P>, owner: u32, kind: u8, state: u8, a: 
     id
 }
 
+/// Free a node that owns nothing, reads nothing and is read by nothing, and
+/// whose kind has nothing to give back.
+fn Cx.free_leaf<M, P>(mut cx: Cx<M, P>, id: u32) {
+    cx.detach(id)
+    cx.nodes[id].version = cx.nodes[id].version.wrapping_add(1)
+    cx.nodes[id].state = CLEAN
+    cx.nodes[id].kind = K_FREE
+    cx.free_nodes.push(id)
+}
+
 fn Cx.detach<M, P>(mut cx: Cx<M, P>, id: u32) {
     let n = cx.nodes[id]
     if n.prev != NIL {
@@ -529,18 +606,18 @@ fn Cx.reap<M, P>(mut cx: Cx<M, P>, id: u32) {
     cx.nodes[id].state = CLEAN
     cx.nodes[id].kind = K_FREE
     match n.kind {
-        K_BLOCK => {
-            cx.pending_free.push(n.a)
-            cx.pending_free.push(n.b)
-        }
         K_MEMO | K_EFFECT => cx.free_parts.push(n.a)
-        K_VIEW => cx.free_binds(n.a)
+        K_VIEW => {
+            cx.free_binds(n.a)
+            cx.free_handlers(n.d)
+            if n.c != NIL {
+                cx.pending_free.push(n.c)
+                cx.pending_free.push(n.b)
+            }
+        }
         K_SLOT => {
             cx.free_parts.push(n.a)
             cx.free_content(n.b)
-        }
-        K_HANDLER => {
-            if n.a != NIL { cx.free_msgs.push(n.a) }
         }
         K_TIMER => {
             cx.free_msgs.push(n.a)
@@ -611,6 +688,19 @@ fn Cx.free_binds<M, P>(mut cx: Cx<M, P>, first: u32) {
         cx.binds[i].next = cx.free_bind
         cx.free_bind = i
         i = next
+    }
+}
+
+fn Cx.free_handlers<M, P>(mut cx: Cx<M, P>, first: u32) {
+    let i = first
+    while i != NIL {
+        let h = cx.handlers[i]
+        if h.msg != NIL { cx.free_msgs.push(h.msg) }
+        cx.handlers[i].msg = NIL
+        cx.handlers[i].version = h.version.wrapping_add(1)
+        cx.handlers[i].next = cx.free_handler
+        cx.free_handler = i
+        i = h.next
     }
 }
 

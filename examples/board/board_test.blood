@@ -54,8 +54,11 @@ fn fire(mut m: Model, mut cx: scui.Cx<Msg, Part>, id: str, event: str) needs { s
 /// What the listeners and timers that exist now would send.
 fn messages(cx: scui.Cx<Msg, Part>) -> Vec<Msg> {
     let out: Vec<Msg> = []
+    for handler in cx.handlers {
+        if handler.msg != scui.NIL { out.push(cx.msgs[handler.msg]) }
+    }
     for node in cx.nodes {
-        if (node.kind == scui.K_HANDLER || node.kind == scui.K_TIMER) && node.a != scui.NIL { out.push(cx.msgs[node.a]) }
+        if node.kind == scui.K_TIMER && node.a != scui.NIL { out.push(cx.msgs[node.a]) }
     }
     out
 }
@@ -435,10 +438,11 @@ test "a thousand random changes leave the page a new app would show" {
             let expected = std.text.replace(expected, "<button aria-pressed=\"false\" id=\"chaos\">", "<button aria-pressed=\"true\" id=\"chaos\">")
             assert settled(scui.html(cx)) == expected
             // Nothing is left behind. What the status shows is all there is more
-            // of: the timer, its two atoms and the view, which is four nodes.
+            // of: the timer, its two atoms and the view, whose template binds
+            // four nodes.
             let live = cx.live_counts()
             let new = other.live_counts()
-            assert live.0 == new.0 + 5
+            assert live.0 == new.0 + 4
             assert live.1 == new.1 + 4
         }
         assert most > 6

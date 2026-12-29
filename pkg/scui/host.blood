@@ -18,6 +18,8 @@ pub extern service Sys {
     fn log(text: [u8], is_error: u32) = "scui_log"
     fn state_get() -> u64 = "scui_state_get"
     fn state_set(handle: u64) = "scui_state_set"
+    fn park_get() -> u64 = "scui_park_get"
+    fn park_set(handle: u64) = "scui_park_set"
     fn publish(ops: [u32], strings: [u8], after: u32) = "scui_publish"
     fn published(word: u32) -> u32 = "scui_published"
     fn event_word(index: u32) -> u32 = "scui_event_word"
@@ -160,16 +162,16 @@ pub fn run_start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: st
 pub fn run_handlers<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, handlers: Vec<u32>, update: (mut A, mut Cx<M, P>, move M) -> ()) {
     for packed in handlers {
         let id = packed & (MAX_SLOTS - 1)
-        if id >= cx.nodes.len() { continue }
-        let n = cx.nodes[id]
-        if n.kind != K_HANDLER || (n.version & 0xFF) != (packed >> SLOT_BITS) { continue }
-        // What it creates belongs to the view it is part of.
-        let saved = cx.enter(n.owner, cx.version_of(n.owner), NIL)
-        if n.a != NIL {
-            let msg = cx.msgs[n.a].clone()
+        if id >= cx.handlers.len() { continue }
+        let h = cx.handlers[id]
+        if (h.version & 0xFF) != (packed >> SLOT_BITS) { continue }
+        // What it creates belongs to whoever its view belongs to.
+        let saved = cx.enter(h.owner, cx.version_of(h.owner), NIL)
+        if h.msg != NIL {
+            let msg = cx.msgs[h.msg].clone()
             update(mut m, mut cx, move msg)
         }
-        if n.b != NIL && cx.alive(id, n.version) { cx.notify(n.b) }
+        if h.edited != NIL && cx.handlers[id].version == h.version { cx.notify(h.edited) }
         cx.leave(saved)
         if (cx.event.result & DISPATCH_STOP_PROPAGATION) != 0 { break }
     }
@@ -199,52 +201,69 @@ fn run_after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P:
 
 // ---- what an app's exports call -----------------------------------------------------------
 //
-// Each takes the state out of its box, does its work, and puts it back. The
-// type arguments name the app's model, message and part types.
+// The state lives in a `std.hot` box between calls from JS. Each of these
+// takes it out, does its work, and puts it back. The type arguments name the
+// app's model, message and part types, and `key` is the box's key for them,
+// which the app's glue makes once: without it the box would work out, on
+// every call, what it holds.
 //
 // JS can call these while an earlier call is still running: an event fired
-// by `element.click()`, a callback that `array.map` runs. `scui.js` puts the
-// state back in the box for the time of a call into JS, so that the inner
-// call finds it. The leaf calls do not, and then the inner call is refused.
+// by `element.click()`, a callback that `array.map` runs. The earlier call
+// has the box then. `scui.js` leaves the state in a second box for the time
+// of a call into JS, where the inner call finds it. The leaf calls do not,
+// and then the inner call is refused.
 
 fn refused() needs { Sys } {
     log_error("super-crunch-ui: JS called the app during a call that was made with one of the `_leaf` functions of scui.js, and was ignored. Make that call with scui.js.call or scui.js.run instead.")
 }
 
+/// The key of the box an app's state is in. An app makes it once, as a constant:
+/// `const STATE: std.hot.BoxKey<scui.State<Model, Msg, Part>> = scui.key<Model, Msg, Part>()`.
+pub fn key<A: std.Storable, M: std.Storable, P: std.Storable>() -> std.hot.BoxKey<State<A, M, P>> {
+    std.hot.box_key<State<A, M, P>>()
+}
+
 /// `ww_start`: after `init` has made the model.
-pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn start<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
     Sys.state_set(handle)
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return }
-    run_start(mut s.m, mut s.cx, update)
-    std.hot.box_put<State<A, M, P>>(handle, move s)
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            run_start(mut s.m, mut s.cx, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+        }
+        .Busy => {}
+        .Invalid => {}
+    }
 }
 
 /// `ww_worker` and `ww_service_worker`: the same app without a page. `m` is
 /// what the worker keeps between messages; there is no view.
-pub fn start_worker<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn start_worker<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, move m: A, move cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = std.hot.box_new<State<A, M, P>>(move State { m, cx })
     Sys.state_set(handle)
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return }
-    finish(mut s.m, mut s.cx, update)
-    std.hot.box_put<State<A, M, P>>(handle, move s)
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            finish(mut s.m, mut s.cx, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+        }
+        .Busy => {}
+        .Invalid => {}
+    }
 }
 
-/// `ww_dispatch`: handle the event in the buffer. Returns dispatch flags.
-pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
-    let handle = Sys.state_get()
-    if handle == 0 { return 0 }
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
-        refused()
-        return 0
-    }
-    let outermost = s.cx.depth == 0
-    if outermost { s.cx.begin_batch() }
+fn dispatch_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+    let outermost = cx.depth == 0
+    if outermost { cx.begin_batch() }
     let count = Sys.event_word(0)
     let key_len = Sys.event_word(3)
     let value_len = Sys.event_word(4)
     let strings = EVENT_HEADER + count * 4
-    let handlers: Vec<u32> = Vec.with_capacity(count.to_u64())
+    // The list of the last event is used again, rather than a new one made.
+    let handlers = std.mem.take(mut cx.event_handlers)
+    handlers.clear()
     for i in 0..count {
         handlers.push(Sys.event_word(EVENT_HEADER / 4 + i))
     }
@@ -258,46 +277,101 @@ pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std
         value: event_text(strings + key_len, value_len)
     }
     // An event inside an event: the outer one goes on afterwards.
-    let outer = std.mem.replace(mut s.cx.event, move event)
-    run_handlers(mut s.m, mut s.cx, handlers, update)
-    let flags = s.cx.event.result
+    let outer = std.mem.replace(mut cx.event, move event)
+    run_handlers(mut m, mut cx, handlers, update)
+    if cx.event_handlers.is_empty() { cx.event_handlers = handlers }
+    let flags = cx.event.result
     if outermost {
-        finish(mut s.m, mut s.cx, update)
+        finish(mut m, mut cx, update)
     } else {
-        s.cx.event = outer
+        cx.event = outer
     }
-    std.hot.box_put<State<A, M, P>>(handle, move s)
     flags
 }
 
+/// `ww_dispatch`: handle the event in the buffer. Returns dispatch flags.
+pub fn dispatch<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return 0 }
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            let flags = dispatch_in(mut s.m, mut s.cx, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            flags
+        }
+        .Busy => {
+            let park = Sys.park_get()
+            let .Some(s) = std.hot.try_box_take<State<A, M, P>>(park) else {
+                refused()
+                return 0
+            }
+            let flags = dispatch_in(mut s.m, mut s.cx, update)
+            std.hot.box_put<State<A, M, P>>(park, move s)
+            flags
+        }
+        .Invalid => 0
+    }
+}
+
+fn timer_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let outermost = cx.depth == 0
+    if outermost { cx.begin_batch() }
+    run_timer(mut m, mut cx, id, update)
+    if outermost { finish(mut m, mut cx, update) }
+}
+
 /// `ww_timer`.
-pub fn timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn timer<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, id: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return }
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
-        refused()
-        return
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            timer_in(mut s.m, mut s.cx, id, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+        }
+        .Busy => {
+            let park = Sys.park_get()
+            let .Some(s) = std.hot.try_box_take<State<A, M, P>>(park) else {
+                refused()
+                return
+            }
+            timer_in(mut s.m, mut s.cx, id, update)
+            std.hot.box_put<State<A, M, P>>(park, move s)
+        }
+        .Invalid => {}
     }
-    let outermost = s.cx.depth == 0
-    if outermost { s.cx.begin_batch() }
-    run_timer(mut s.m, mut s.cx, id, update)
-    if outermost { finish(mut s.m, mut s.cx, update) }
-    std.hot.box_put<State<A, M, P>>(handle, move s)
+}
+
+fn after_update_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let outermost = cx.depth == 0
+    if outermost { cx.begin_batch() }
+    run_after_update(mut m, mut cx, update)
+    if outermost { finish(mut m, mut cx, update) }
 }
 
 /// `ww_after_update`.
-pub fn after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+pub fn after_update<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
     let handle = Sys.state_get()
     if handle == 0 { return }
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
-        refused()
-        return
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            after_update_in(mut s.m, mut s.cx, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+        }
+        .Busy => {
+            let park = Sys.park_get()
+            let .Some(s) = std.hot.try_box_take<State<A, M, P>>(park) else {
+                refused()
+                return
+            }
+            after_update_in(mut s.m, mut s.cx, update)
+            std.hot.box_put<State<A, M, P>>(park, move s)
+        }
+        .Invalid => {}
     }
-    let outermost = s.cx.depth == 0
-    if outermost { s.cx.begin_batch() }
-    run_after_update(mut s.m, mut s.cx, update)
-    if outermost { finish(mut s.m, mut s.cx, update) }
-    std.hot.box_put<State<A, M, P>>(handle, move s)
 }
 
 fn no_answer(block: u32, count: u32) -> u32 needs { Sys } {
@@ -306,40 +380,64 @@ fn no_answer(block: u32, count: u32) -> u32 needs { Sys } {
     Sys.arg_finish()
 }
 
-/// `ww_callback`: JS called a function made by `scui.js.callback`. Returns
-/// the address of what it answered.
-pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
-    let handle = Sys.state_get()
-    if handle == 0 { return no_answer(block, count) }
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else {
-        refused()
-        return no_answer(block, count)
-    }
-    let outermost = s.cx.depth == 0
-    if outermost { s.cx.begin_batch() }
-    let reply = scui.js.run_callback(mut s.m, mut s.cx, id, block, count, update)
-    // An object in the answer has to outlive the batch that ends here.
+/// Runs the callback and leaves its answer in the argument buffer. What it
+/// returns is an object in the answer, or 0: it has to outlive the batch
+/// that ends here, until the answer is on its way.
+fn callback_in<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(mut m: A, mut cx: Cx<M, P>, id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) needs { Sys } {
+    let outermost = cx.depth == 0
+    if outermost { cx.begin_batch() }
+    let reply = scui.js.run_callback(mut m, mut cx, id, block, count, update)
     let kept: u32 = if reply is .Object(o) { o.id } else { 0 }
-    s.cx.retain(kept)
-    if outermost { finish(mut s.m, mut s.cx, update) }
+    cx.retain(kept)
+    if outermost { finish(mut m, mut cx, update) }
     // Last: JS reads the answer before anything else can use this buffer.
     Sys.arg_reset()
-    s.cx.arg_queued = false
-    scui.js.arg(mut s.cx, reply)
-    s.cx.drop_ref(kept)
-    std.hot.box_put<State<A, M, P>>(handle, move s)
-    Sys.arg_finish()
+    cx.arg_queued = false
+    scui.js.arg(mut cx, reply)
+    cx.drop_ref(kept)
+}
+
+/// `ww_callback`: JS called a function made by `scui.js.callback`. Returns
+/// the address of what it answered.
+pub fn callback<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>, id: u32, block: u32, count: u32, update: (mut A, mut Cx<M, P>, move M) -> ()) -> u32 needs { Sys } {
+    let handle = Sys.state_get()
+    if handle == 0 { return no_answer(block, count) }
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            callback_in(mut s.m, mut s.cx, id, block, count, update)
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+            Sys.arg_finish()
+        }
+        .Busy => {
+            let park = Sys.park_get()
+            let .Some(s) = std.hot.try_box_take<State<A, M, P>>(park) else {
+                refused()
+                return no_answer(block, count)
+            }
+            callback_in(mut s.m, mut s.cx, id, block, count, update)
+            std.hot.box_put<State<A, M, P>>(park, move s)
+            Sys.arg_finish()
+        }
+        .Invalid => no_answer(block, count)
+    }
 }
 
 /// `ww_mirror`: whether the mirror is kept. If so, JS finds it where the batch
 /// usually is.
-pub fn mirror<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>() -> u32 needs { Sys } {
+pub fn mirror<A: App<M, P> + std.Storable, M: std.Storable + std.Clone, P: std.Storable + std.Clone>(key: std.hot.BoxKey<State<A, M, P>>) -> u32 needs { Sys } {
     if Sys.verify() == 0 { return 0 }
     let handle = Sys.state_get()
     if handle == 0 { return 1 }
-    let .Some(s) = std.hot.try_box_take<State<A, M, P>>(handle) else { return 1 }
-    s.cx.mirror.serialize()
-    Sys.publish(s.cx.mirror.words, s.cx.mirror.heap, if s.cx.after.is_empty() { 0 } else { 1 })
-    std.hot.box_put<State<A, M, P>>(handle, move s)
+    match std.hot.try_box_lease<State<A, M, P>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, s) = move pair
+            s.cx.mirror.serialize()
+            Sys.publish(s.cx.mirror.words, s.cx.mirror.heap, if s.cx.after.is_empty() { 0 } else { 1 })
+            std.hot.box_restore<State<A, M, P>>(move lease, move s)
+        }
+        .Busy => {}
+        .Invalid => {}
+    }
     1
 }

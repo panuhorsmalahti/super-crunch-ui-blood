@@ -923,7 +923,7 @@ test "selector_touches_two_rows" {
             send(mut m, mut cx, .Numbers(first))
             first += 1000
         }
-        assert cx.selectors[m.picked.index].entries.len() <= 1000
+        assert cx.selectors[m.picked.index].used <= 1000
         send(mut m, mut cx, .Pick(4001))
         assert scui.html(cx).contains("<li class=\"on\">4001</li>")
     }
@@ -980,5 +980,15 @@ test "dropping_state_may_use_the_runtime" {
         assert m.dropped == ["dropped"]
         assert m.late == 0
         assert scui.html(cx) == "<p>1</p>"
+    }
+}
+
+test "stamps_of_different_texts_differ" {
+    let texts = ["", "a", "b", "ab", "ba", "abcdefg", "abcdefgh", "abcdefghi", "abcdefgh ", "pretty red table", "pretty red table !!!", "pretty red tablf", "qretty red table", "pretty red tablepretty red table"]
+    for i in 0..texts.len() {
+        for j in 0..texts.len() {
+            assert (scui.mix_text(0, texts[i]) == scui.mix_text(0, texts[j])) == (i == j)
+        }
+        assert scui.mix_text(1, texts[i]) != scui.mix_text(2, texts[i])
     }
 }
